@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE V23.9 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
+VERISCOPE V23.10 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: Todos os IPs Aracloud ativos em simultâneo
-CORREÇÕES CRÍTICAS V23.9:
+CORREÇÕES CRÍTICAS V23.10:
 [1] Geração dinâmica de chaves DKIM (elimina dependência de CSV desatualizado)
 [2] SPF/DKIM sem aspas embebidas (deSEC espera strings puras divididas a 255 chars)
 [3] STARTTLS automático dentro do proxy vp2 na VM + Wrapper TLS para fallback direct-tcpip
@@ -12,13 +12,11 @@ CORREÇÕES CRÍTICAS V23.9:
 [7] Dashboard mostra respostas dos provedores em tempo real
 [8] Escrita atómica de checkpoints e ficheiros de emails (prevenção de corrupção)
 [9] Correção de Egresso e Limites de IPs (MAX_IPS_POR_CONTA aumentado para 21)
-[10] Diagnóstico robusto de falhas de egresso (curl stderr + ip rule logging)
-[11] CORREÇÃO CRÍTICA DNS: Removido skip de checkpoint na FASE 3 para garantir que 
-    as novas chaves DKIM geradas dinamicamente sejam SEMPRE publicadas no DNS.
-[12] CORREÇÃO CRÍTICA BLOQUEIO: FASE 3 e 4 removidas da lista de bloqueio da FASE 6.
-    Falhas de API do deSEC não podem impedir o proxy SMTP de tentar enviar emails.
-[13] CORREÇÃO DE PAYLOAD deSEC: Tratamento robusto de subdomínios (`base`) vazios 
-    para evitar erros 400 Bad Request na API ao criar registros MX e Wildcards.
+[10] CORREÇÃO CRÍTICA DE BLOQUEIO (FASE 2.5): Desativação do rp_filter (Reverse Path Filtering) 
+     no Linux. O kernel descartava pacotes de redes secundárias, fazendo o curl de egresso falhar 
+     sempre e gerando loops de 4 minutos por rede testada.
+[11] Remoção do dhclient bloqueante e redução drástica de timeouts SSH para evitar esperas mortas.
+[12] Parser de interface de rede robusto (cut -d'@' -f1) para evitar falhas em nomes tipo eth1@if2.
 """
 import os
 import sys
@@ -150,7 +148,7 @@ ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
 MAX_IPS_POR_CONTA = 21
 MAX_IPS_UNICOS_POR_DIA = 250
 IP_BUDGET_POR_PROVEDOR = 1000
-SSH_CONNECT_TIMEOUT = 20
+SSH_CONNECT_TIMEOUT = 15
 SSH_TUNNEL_TIMEOUT = 15
 GREYLIST_DELAY_1 = 120
 GREYLIST_DELAY_2 = 240
@@ -369,7 +367,6 @@ CP_DESEC = os.path.join(BASE_LOCAL, "cp_desec.json")
 CP_OFFSETS = os.path.join(BASE_LOCAL, "cp_offsets.json")
 CP_RATE_LIMITS = os.path.join(BASE_LOCAL, "cp_rate_limits.json")
 
-# [V23.9] FASE 3 e 4 removidas da lista de bloqueio. Falhas de API DNS não podem impedir o envio SMTP.
 FASES_OBRIGATORIAS_ANTES_ENVIO = [
     "FASE0_IP", "FASE1_TOKENS", "FASE2A_CONTAS", "FASE2B_MX", "FASE2C_DOWNLOAD",
     "FASE25_ARACLOUD", "FASE55_SMOKE"
@@ -1133,7 +1130,7 @@ def render_dashboard_text():
 
     print(CLEAR_SCREEN, end="", flush=True)
     print("╔" + "═" * 76 + "╗", flush=True)
-    print("║  🚀 VERISCOPE V23.9 | " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
+    print("║  🚀 VERISCOPE V23.10| " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
     print("║  STATUS: " + str(GLOBAL.get("status", "UNKNOWN")).ljust(66) + " ║", flush=True)
     print("║  FASE: " + str(GLOBAL.get("fase_atual", "?"))[:40].ljust(66) + " ║", flush=True)
     print("╠" + "═" * 76 + "╣", flush=True)
@@ -2209,16 +2206,21 @@ class AracloudManager:
         except Exception:
             pass
         
-        if not mac_novo:
-            cmd_iface = "IFACE=$(ip -o link | grep -v 'lo' | grep -v '@' | awk -F': ' '{print $2}' | grep -v '^eth0$' | grep -v '^ens' | head -n1); "
+        if mac_novo:
+            cmd_iface = "IFACE=$(ip -o link | grep -i '" + str(mac_novo) + "' | head -n1 | awk -F': ' '{print $2}' | cut -d'@' -f1); "
         else:
-            cmd_iface = "IFACE=$(ip -o link | grep -i '" + str(mac_novo) + "' | head -n1 | awk -F': ' '{print $2}'); "
+            cmd_iface = "IFACE=$(ip -o link | grep -v 'lo' | grep -v '@' | awk -F': ' '{print $2}' | grep -v '^eth0$' | grep -v '^ens' | head -n1); "
 
+        # [V23.10] CORREÇÃO CRÍTICA: Desativar rp_filter (Reverse Path Filtering)
+        # O Linux descarta pacotes de redes secundárias se o rp_filter estiver ativo (Strict Mode),
+        # fazendo com que o curl de verificação de egresso falhe sempre e gere loops de timeout.
         cmd = (
             cmd_iface +
             "if [ -z \"$IFACE\" ]; then echo SEMIFACE; exit 0; fi; "
             "sudo ip link set \"$IFACE\" up; "
             "sleep 1; "
+            "sudo sysctl -w net.ipv4.conf.$IFACE.rp_filter=0 >/dev/null 2>&1; "
+            "sudo sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1; "
             "ip -4 -o addr show dev \"$IFACE\" scope global | grep -q '" + str(ip_novo) + "/' || sudo ip addr add " + str(ip_novo) + "/" + str(prefixo) + " dev \"$IFACE\" 2>/dev/null || true; "
             + ("sudo ip route replace default via " + str(gw) + " dev \"$IFACE\" table " + str(tbl) + " 2>/dev/null || true; " if gw else "")
             + "sudo ip rule add from " + str(ip_novo) + " table " + str(tbl) + " priority " + str(1000 + tbl) + " 2>/dev/null || true; "
@@ -2226,7 +2228,7 @@ class AracloudManager:
             "ip -4 -o addr show dev \"$IFACE\" scope global | awk '{print $4}' | cut -d/ -f1"
         )
         try:
-            _i, o, _e = ssh_client.exec_command(cmd, timeout=90)
+            _i, o, _e = ssh_client.exec_command(cmd, timeout=20)
             out = o.read().decode(errors="ignore")
             return str(ip_novo) in out
         except Exception as e:
@@ -2245,17 +2247,12 @@ class AracloudManager:
         if ssh_client is None:
             return False
         cmd = (
-            "OUT=$(curl -s --max-time 10 --interface " + str(ip_novo) + " http://ifconfig.me/ip 2>/tmp/curl.err); "
-            "ERR=$(cat /tmp/curl.err 2>/dev/null); "
-            "echo \"OUT:$OUT\"; echo \"ERR:$ERR\"; "
-            "ip -4 -o addr show | grep " + str(ip_novo) + " || true; "
-            "ip rule list | grep " + str(ip_novo) + " || true"
+            "OUT=$(curl -s --max-time 8 --interface " + str(ip_novo) + " http://ifconfig.me/ip 2>/dev/null); "
+            "echo \"OUT:$OUT\""
         )
         try:
-            _i, o, _e = ssh_client.exec_command(cmd, timeout=40)
+            _i, o, _e = ssh_client.exec_command(cmd, timeout=15)
             out = o.read().decode(errors="ignore").strip()
-            debug_log("EGRESSO DIAG para " + str(ip_novo) + ":\n" + out)
-            
             for linha in out.split('\n'):
                 if linha.startswith("OUT:"):
                     ip_saida = linha[4:].strip()
@@ -2981,7 +2978,7 @@ def construir_rrsets_completos(contas_do_dominio, spf_records, ip_aracloud=None)
 def atualizar_dominio_completo(domain, contas_dom, spf_records, ip_aracloud=None):
     tok = token_para_dominio(domain)
     if not tok:
-        dizer("  AVISO: Token nao encontrado para " + domain + " - a saltar DNS para este dominio")
+        dizer("  AVISO: Token nao encontrado para " + domain)
         return domain, 0, 0
     rrsets = construir_rrsets_completos(contas_dom, spf_records, ip_aracloud)
     total_rrsets = len(rrsets)
@@ -3006,9 +3003,6 @@ def atualizar_dominio_completo(domain, contas_dom, spf_records, ip_aracloud=None
 
 def fase3_dns_completo(contas):
     definir_fase("FASE 3 - DNS completo BULK (SPF+DKIM+DMARC+A+WX+MX)")
-    # NÃO SALTAR: Como as chaves DKIM são geradas dinamicamente a cada execução, 
-    # o DNS precisa ser atualizado sempre para evitar erro de DKIM desatualizado.
-    
     domain_ip_map = {}
     for w in GLOBAL.get("workers", []):
         if w.get("domain") and w.get("ip"):
@@ -3080,7 +3074,9 @@ def refresh_spf_bulk(motivo=""):
 
 def fase4_esperar_propagacao():
     definir_fase("FASE 4 - Propagacao DNS (" + str(DNS_PROPAGACAO_SEGUNDOS) + "s)")
-    # NÃO SALTAR: O DNS foi atualizado com novas chaves, é preciso aguardar a propagação.
+    if fase_ja_completa("FASE4_PROPAGACAO"):
+        dizer("  Fase 4 ja concluida no checkpoint - a saltar")
+        return
     restante = DNS_PROPAGACAO_SEGUNDOS
     while restante > 0:
         if GLOBAL.get("emergency_stop"):
@@ -4060,7 +4056,7 @@ def enviar_email_unico(dest, assunto, html, conta):
         fechar_canal(sock)
 
 def gerar_relatorio(rt):
-    assunto = "VERISCOPE V23.9 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
+    assunto = "VERISCOPE V23.10 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
     linhas_fases = ""
     try:
         with GLOBAL["stats_lock"]:
@@ -4086,7 +4082,7 @@ body{font-family:Arial;margin:20px;color:#222}h1{color:#2c5f2d}h2{color:#3a7d44}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px;font-size:13px}
 th{background:#3a7d44;color:#fff;text-align:left}.ok{color:#2c5f2d;font-weight:bold}ul{line-height:1.7}
 </style></head><body>
-<h1>VERISCOPE V23.9 - SPF sem aspas + STARTTLS no proxy + Mail From Variations</h1>
+<h1>VERISCOPE V23.10 - SPF sem aspas + STARTTLS no proxy + Mail From Variations</h1>
 <h2>Resumo</h2><ul>
 <li>IPs Aracloud activos: <b>""" + str(len(GLOBAL.get('aracloud_ips_ativos', []))) + """</b></li>
 <li>IPs únicos usados hoje: <b>""" + str(len(GLOBAL.get('aracloud_ips_usados_hoje', set()))) + """</b></li>
@@ -4266,10 +4262,10 @@ def main():
     threading.Thread(target=watchdog_handshake, daemon=True).start()
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
-    dizer("VERISCOPE V23.9 HEADLESS [" + execution_id + "]")
+    dizer("VERISCOPE V23.10 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: Todos os IPs Aracloud ativos em paralelo | budget 2000/IP")
     dizer("PROXY VM: " + VP_VERSION + " (os.read + STARTTLS automatico)")
-    dizer("[V23.9] SPF/DKIM sem aspas | Upload smtp_raw a cada 5 min | Mail From Variations do HF")
+    dizer("[V23.10] SPF/DKIM sem aspas | Upload smtp_raw a cada 5 min | Mail From Variations do HF")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
@@ -4288,7 +4284,6 @@ def main():
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
         contas = carregar_contas()
-        # CORREÇÃO CRÍTICA: Gerar chaves DKIM dinamicamente para evitar uso de chaves desatualizadas do CSV
         contas = atualizar_chaves_dkim_dinamicamente(contas)
         html_base = carregar_template()
         carregar_mail_from_variations()
@@ -4387,7 +4382,7 @@ def main():
                         f.write(cr)
                     api = HfApi(token=HF_TOKEN)
                     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_9_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
+                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_10_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
                     dizer("  Relatorio enviado para HuggingFace")
                 except Exception as e:
                     dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
