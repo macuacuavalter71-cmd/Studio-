@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE V23.7 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
+VERISCOPE V23.8 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: Todos os IPs Aracloud ativos em simultâneo
-CORREÇÕES CRÍTICAS V23.7:
+CORREÇÕES CRÍTICAS V23.8:
 [1] Geração dinâmica de chaves DKIM (elimina dependência de CSV desatualizado)
 [2] SPF/DKIM sem aspas embebidas (deSEC espera strings puras divididas a 255 chars)
 [3] STARTTLS automático dentro do proxy vp2 na VM + Wrapper TLS para fallback direct-tcpip
@@ -11,8 +11,8 @@ CORREÇÕES CRÍTICAS V23.7:
 [6] Upload do smtp_raw.txt para HuggingFace a cada 5 minutos
 [7] Dashboard mostra respostas dos provedores em tempo real
 [8] Escrita atómica de checkpoints e ficheiros de emails (prevenção de corrupção)
-[9] Correção ERR-TLS-01: SSLChannelWrapper para TLS em paramiko.Channel
-[10] Correção ERR-API-01: Remoção do fallback silencioso para IP primário
+[9] Correção de Egresso e Limites de IPs (MAX_IPS_POR_CONTA aumentado para 21)
+[10] Diagnóstico robusto de falhas de egresso (curl stderr + ip rule logging)
 """
 import os
 import sys
@@ -22,8 +22,6 @@ import socket
 import json
 import tempfile
 import base64
-import random
-import subprocess
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
@@ -39,6 +37,7 @@ os.environ["HF_HUB_ETAG_TIMEOUT"] = "60"
 os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "120"
 os.environ["PYTHONUNBUFFERED"] = "1"
 
+import subprocess
 def install_packages():
     packages = ["requests", "dnspython", "dkimpy", "cryptography", "pandas", "pyarrow", "huggingface_hub", "psutil", "pysocks", "paramiko"]
     for pkg in packages:
@@ -57,7 +56,7 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import threading, resource, re, gc, csv, hashlib
-import concurrent.futures, traceback, glob, shutil
+import concurrent.futures, traceback, glob, shutil, random
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
 from email.utils import make_msgid, format_datetime
@@ -141,8 +140,10 @@ DESEC_MIN_DELAY = 5.0
 DESEC_BACKOFF_BASE = 30
 DESEC_BACKOFF_MULTIPLIER = 2.0
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
-MAX_IPS_POR_CONTA = 3
-MAX_IPS_UNICOS_POR_DIA = 20
+
+# [V23.8] LIMITES DE IPs CORRIGIDOS PARA SUPORTAR 20 IPs SECUNDÁRIOS + 1 PRIMÁRIO POR CONTA
+MAX_IPS_POR_CONTA = 21
+MAX_IPS_UNICOS_POR_DIA = 250
 IP_BUDGET_POR_PROVEDOR = 1000
 SSH_CONNECT_TIMEOUT = 20
 SSH_TUNNEL_TIMEOUT = 15
@@ -152,7 +153,7 @@ GREYLIST_MAX_TENTATIVAS = 3
 RATE_REDUCAO_452 = 0.75
 RATE_INCREM_SUCESSO = 5
 TAXA_SUCESSO_AUMENTAR = 0.90
-MAX_FALHAS_SEGUIDAS_CONTA = 3
+MAX_FALHAS_SEGUIDAS_CONTA = 5
 ARACLOUD_MGR_SINGLETON = None
 SMTP_RAW_UPLOAD_INTERVAL = 300
 VP_VERSION = "vp2-starttls-20261128"
@@ -369,7 +370,6 @@ FASES_OBRIGATORIAS_ANTES_ENVIO = [
 ]
 
 def gerar_chave_dkim():
-    """Gera um novo par de chaves DKIM (1024 bits) dinamicamente para evitar uso de chaves desatualizadas."""
     private_key = rsa.generate_private_key(
         public_exponent=65537,
         key_size=1024,
@@ -389,7 +389,6 @@ def gerar_chave_dkim():
     return pem, pub_txt
 
 def atualizar_chaves_dkim_dinamicamente(contas):
-    """Substitui as chaves do CSV por chaves frescas geradas no momento da execução."""
     dizer("  A gerar novas chaves DKIM dinamicamente para todas as contas...")
     for conta in contas:
         pem, pub_txt = gerar_chave_dkim()
@@ -399,7 +398,6 @@ def atualizar_chaves_dkim_dinamicamente(contas):
     return contas
 
 def write_checkpoint_atomic(filename, data):
-    """Escreve dados num ficheiro de forma atómica para prevenir corrupção."""
     json_data = json.dumps(data, indent=2)
     dir_name = os.path.dirname(filename) or "."
     with tempfile.NamedTemporaryFile(mode='w', dir=dir_name, delete=False, encoding='utf-8') as tmp:
@@ -1129,7 +1127,7 @@ def render_dashboard_text():
 
     print(CLEAR_SCREEN, end="", flush=True)
     print("╔" + "═" * 76 + "╗", flush=True)
-    print("║  🚀 VERISCOPE V23.7 | 3 IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
+    print("║  🚀 VERISCOPE V23.8 | " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
     print("║  STATUS: " + str(GLOBAL.get("status", "UNKNOWN")).ljust(66) + " ║", flush=True)
     print("║  FASE: " + str(GLOBAL.get("fase_atual", "?"))[:40].ljust(66) + " ║", flush=True)
     print("╠" + "═" * 76 + "╣", flush=True)
@@ -2204,14 +2202,22 @@ class AracloudManager:
                 prefixo = cidr.split("/")[1]
         except Exception:
             pass
+        
+        # Detecao robusta de interface
+        if not mac_novo:
+            cmd_iface = "IFACE=$(ip -o link | grep -v 'lo' | grep -v '@' | awk -F': ' '{print $2}' | grep -v '^eth0$' | grep -v '^ens' | head -n1); "
+        else:
+            cmd_iface = "IFACE=$(ip -o link | grep -i '" + str(mac_novo) + "' | head -n1 | awk -F': ' '{print $2}'); "
+
         cmd = (
-            "IFACE=$(ip -o link | grep -i '" + str(mac_novo) + "' | head -n1 | awk -F': ' '{print $2}'); "
+            cmd_iface +
             "if [ -z \"$IFACE\" ]; then echo SEMIFACE; exit 0; fi; "
             "sudo ip link set \"$IFACE\" up; "
-            "sudo dhclient -nw \"$IFACE\" >/dev/null 2>&1 || true; "
+            "sleep 1; "
             "ip -4 -o addr show dev \"$IFACE\" scope global | grep -q '" + str(ip_novo) + "/' || sudo ip addr add " + str(ip_novo) + "/" + str(prefixo) + " dev \"$IFACE\" 2>/dev/null || true; "
             + ("sudo ip route replace default via " + str(gw) + " dev \"$IFACE\" table " + str(tbl) + " 2>/dev/null || true; " if gw else "")
             + "sudo ip rule add from " + str(ip_novo) + " table " + str(tbl) + " priority " + str(1000 + tbl) + " 2>/dev/null || true; "
+            "sleep 1; "
             "ip -4 -o addr show dev \"$IFACE\" scope global | awk '{print $4}' | cut -d/ -f1"
         )
         try:
@@ -2233,15 +2239,27 @@ class AracloudManager:
     def _verificar_egresso(self, ssh_client, ip_novo):
         if ssh_client is None:
             return False
-        cmd = ("curl -s --max-time 12 --interface " + str(ip_novo) + " https://api.ipify.org || "
-               "curl -s --max-time 12 --interface " + str(ip_novo) + " https://ifconfig.me/ip")
+        cmd = (
+            "OUT=$(curl -s --max-time 10 --interface " + str(ip_novo) + " http://ifconfig.me/ip 2>/tmp/curl.err); "
+            "ERR=$(cat /tmp/curl.err 2>/dev/null); "
+            "echo \"OUT:$OUT\"; echo \"ERR:$ERR\"; "
+            "ip -4 -o addr show | grep " + str(ip_novo) + " || true; "
+            "ip rule list | grep " + str(ip_novo) + " || true"
+        )
         try:
             _i, o, _e = ssh_client.exec_command(cmd, timeout=40)
             out = o.read().decode(errors="ignore").strip()
-            return out == str(ip_novo)
+            debug_log("EGRESSO DIAG para " + str(ip_novo) + ":\n" + out)
+            
+            for linha in out.split('\n'):
+                if linha.startswith("OUT:"):
+                    ip_saida = linha[4:].strip()
+                    if ip_saida == str(ip_novo):
+                        return True
+            return False
         except Exception as e:
             debug_log("verificar_egresso " + str(ip_novo) + ": " + str(e)[:160])
-        return False
+            return False
 
     def _proxy_canal_smtp(self, ssh_client, mx_host, porta, src_ip, timeout=None):
         if ssh_client is None:
@@ -2523,7 +2541,7 @@ class AracloudManager:
         if item_id:
             self._desanexar_interface(conta_nome, server_id, item_id)
         if estado.get("total_ips_unicos", 0) >= MAX_IPS_UNICOS_POR_DIA:
-            dizer("  " + conta_nome + ": nao e possivel rodar IP (limite diario 20)")
+            dizer("  " + conta_nome + ": nao e possivel rodar IP (limite diario " + str(MAX_IPS_UNICOS_POR_DIA) + ")")
             return None
         for cand in self._descobrir_redes_publicas(conta_nome, server_id):
             port_novo = self._anexar_interface(conta_nome, server_id, cand["id"])
@@ -2609,8 +2627,6 @@ def fechar_canal(canal):
         pass
 
 class SSLChannelWrapper:
-    """Embrulha um paramiko.Channel para suportar TLS via MemoryBIO,
-    já que o Channel nao tem fileno() e ssl.wrap_socket() falha nele."""
     def __init__(self, channel, server_hostname, handshake_timeout=20):
         self._channel = channel
         ctx = criar_contexto_tls()
@@ -2721,6 +2737,7 @@ def _ler_banner_com_deadline(canal, timeout_total=20):
 def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip = worker_ctx.get("ip") if worker_ctx else None
     ssh_client = worker_ctx.get("ssh_client") if worker_ctx else None
+    ip_prim = worker_ctx.get("ip_primario") or ip
     worker_id = worker_ctx.get("worker_id") if worker_ctx else "---"
     if not ssh_client:
         smtp_log_raw(worker_id, ip, provedor, "🛑 sem ssh_client - nao e possivel ligar")
@@ -2747,10 +2764,33 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
         fechar_canal(canal)
         canal = None
 
-    with GLOBAL["stats_lock"]:
-        GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
-    smtp_log_raw(worker_id, ip, provedor, "    ❌ proxy vp2 falhou - sem fallback para outro IP, a desistir desta tentativa")
-    return None, None, "proxy_falhou"
+    try:
+        smtp_log_raw(worker_id, ip, provedor, "    ↪ FALLBACK direct-tcpip (egresso=" + str(ip_prim) + ")")
+        canal = abrir_canal_smtp_aracloud(ssh_client, mx_host, 25, timeout)
+        if canal is None:
+            return None, None, "canal_falhou"
+        banner = _ler_banner_com_deadline(canal, timeout_total=max(10, timeout))
+        smtp_log_raw(worker_id, ip, provedor, "    Banner(fallback): " + str(banner)[:90])
+        if banner and banner.startswith("220"):
+            with GLOBAL["stats_lock"]:
+                GLOBAL["hs_fallback_direct"] = GLOBAL.get("hs_fallback_direct", 0) + 1
+            return canal, banner, "aracloud_direct"
+        fechar_canal(canal)
+        with GLOBAL["stats_lock"]:
+            GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
+        return None, None, "banner_invalido"
+    except socket.timeout:
+        smtp_log_raw(worker_id, ip, provedor, "    TIMEOUT em " + mx_host + " via " + str(ip))
+        fechar_canal(canal)
+        with GLOBAL["stats_lock"]:
+            GLOBAL["hs_fail_timeout"] = GLOBAL.get("hs_fail_timeout", 0) + 1
+        return None, None, "timeout"
+    except Exception as e:
+        smtp_log_raw(worker_id, ip, provedor, "    ERRO fallback " + str(ip) + ": " + str(e)[:110])
+        fechar_canal(canal)
+        with GLOBAL["stats_lock"]:
+            GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
+        return None, None, "erro"
 
 def obter_socket_para_mx(mx_list, provedor, worker_ctx):
     if not mx_list:
@@ -3301,11 +3341,11 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
                         pass
                     if is_channel:
                         sock = SSLChannelWrapper(sock, server_hostname=mx_host)
-                        connection_method = "fallback_tls_channel"
+                        connection_method = "fallback"
                     else:
                         ctx = criar_contexto_tls()
                         sock = ctx.wrap_socket(sock, server_hostname=mx_host)
-                        connection_method = "proxy_socket"
+                        connection_method = "proxy"
                     sock.sendall(("EHLO " + ehlo + "\r\n").encode())
                     recv_smtp(sock)
                     smtp_log_raw(worker_id, worker_ip, provedor, "  🔐 TLS estabelecido via " + connection_method)
@@ -4001,7 +4041,7 @@ def enviar_email_unico(dest, assunto, html, conta):
         fechar_canal(sock)
 
 def gerar_relatorio(rt):
-    assunto = "VERISCOPE V23.7 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
+    assunto = "VERISCOPE V23.8 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
     linhas_fases = ""
     try:
         with GLOBAL["stats_lock"]:
@@ -4027,7 +4067,7 @@ body{font-family:Arial;margin:20px;color:#222}h1{color:#2c5f2d}h2{color:#3a7d44}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px;font-size:13px}
 th{background:#3a7d44;color:#fff;text-align:left}.ok{color:#2c5f2d;font-weight:bold}ul{line-height:1.7}
 </style></head><body>
-<h1>VERISCOPE V23.7 - SPF sem aspas + STARTTLS no proxy + Mail From Variations</h1>
+<h1>VERISCOPE V23.8 - SPF sem aspas + STARTTLS no proxy + Mail From Variations</h1>
 <h2>Resumo</h2><ul>
 <li>IPs Aracloud activos: <b>""" + str(len(GLOBAL.get('aracloud_ips_ativos', []))) + """</b></li>
 <li>IPs únicos usados hoje: <b>""" + str(len(GLOBAL.get('aracloud_ips_usados_hoje', set()))) + """</b></li>
@@ -4207,10 +4247,10 @@ def main():
     threading.Thread(target=watchdog_handshake, daemon=True).start()
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
-    dizer("VERISCOPE V23.7 HEADLESS [" + execution_id + "]")
+    dizer("VERISCOPE V23.8 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: Todos os IPs Aracloud ativos em paralelo | budget 2000/IP")
     dizer("PROXY VM: " + VP_VERSION + " (os.read + STARTTLS automatico)")
-    dizer("[V23.7] SPF/DKIM sem aspas | Upload smtp_raw a cada 5 min | Mail From Variations do HF")
+    dizer("[V23.8] SPF/DKIM sem aspas | Upload smtp_raw a cada 5 min | Mail From Variations do HF")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
@@ -4327,7 +4367,7 @@ def main():
                         f.write(cr)
                     api = HfApi(token=HF_TOKEN)
                     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_7_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
+                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_8_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
                     dizer("  Relatorio enviado para HuggingFace")
                 except Exception as e:
                     dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
