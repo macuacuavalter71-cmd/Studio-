@@ -3,26 +3,27 @@
 PARALELISMO HIERÁRQUICO: Todos os IPs Aracloud ativos em simultâneo
 
 CORREÇÕES CRÍTICAS V23.12 (aplicadas sobre V23.11):
-[1] CORREÇÃO CRÍTICA vp2: Agora o proxy é iniciado APÓS configuração completa
-    da rota policy-based (ip addr + ip route + ip rule). Bind garantido.
+[1] CORREÇÃO CRÍTICA vp2→vp3: Proxy reescrito com verificação de IP atribuído
+    antes do bind. Aborta se IP não estiver na interface.
 [2] CORREÇÃO CRÍTICA FALLBACK: direct-tcpip agora usa (src_ip, 0) como origem
     para forçar o IP correto no túnel SSH.
-[3] CORREÇÃO CRÍTICA TLS: SSLChannelWrapper reescrito - usa ssl.MemoryBIO
-    para handshake correto sobre canal Paramiko.
+[3] CORREÇÃO CRÍTICA TLS: SSLChannelWrapper reescrito com ssl.MemoryBIO para
+    handshake correto sobre canal Paramiko.
 [4] CORREÇÃO CRÍTICA TIMEOUT: EHLO 15s, RCPT 20s, DATA 60s (antes 60/60/60).
-[5] CORREÇÃO CRÍTICA CIRCUIT BREAKER: 3 falhas consecutivas no mesmo MX = skip.
-[6] CORREÇÃO CRÍTICA EGRESSO: Verificação real via ifconfig.me ANTES de registar IP.
+[5] CORREÇÃO CRÍTICA CIRCUIT BREAKER: 3 falhas consecutivas no mesmo MX = skip
+    por 5 minutos.
+[6] CORREÇÃO CRÍTICA EGRESSO: Verificação real via ifconfig.me ANTES de registar
+    IP secundário.
 [7] CORREÇÃO CRÍTICA SMOKE: Se 0 IPs passam smoke, FASE 6 fica BLOQUEADA.
 [8] CORREÇÃO DNS: Mantida string única (deSEC faz chunking automático).
 [9] CORREÇÃO RECONEXÃO: SSH com retry 3x + backoff.
 [10] CORREÇÃO MONITOR: Cooldown 120s entre rotações de IP.
-[11] CORREÇÃO LOG: Egresso real registado por worker no smtp_raw.
-[12] CORREÇÃO BUDGET: Budget por IP+provedor respeitado em fallback.
 """
 
-import os, sys, json, csv, time, socket, re, ssl, hashlib, random, threading, shutil, gc, traceback, subprocess
+import os, sys, json, csv, time, socket, re, ssl, hashlib, random, threading, shutil, gc, traceback, subprocess, glob
 from datetime import datetime, timezone
 from collections import defaultdict, deque
+from itertools import islice
 from urllib.parse import urlparse, urlunparse
 import concurrent.futures
 
@@ -90,8 +91,14 @@ HF_TOKEN = os.environ.get("HF_TOKEN", "")
 FINAL_DESTINATARIO = os.environ.get("FINAL_DESTINATARIO", "")
 
 DESEC_TOKENS_ALL = [
-    "oMKThgLxaoSRF8nGS6iCi1vN9yqo",
-    "4Yamfr48koi4RbzTEJjMLKhqWopG",
+    "csv3VnpfaRDUDZUSK432g4MkjEjp", "MnsqVcVq3m5eJvAjMVPXLx4AosXm",
+    "DhmMCWEiByevLPC9YtH1LaxZYQMn", "PT188Wgpi1f2dJcRKJZK2b1Zuf55",
+    "7vZNhsu9EJS6cHEGdon9pWRfGa3Z", "MnJLB8ruMsoFyu2p7RcSYRS3J2zn",
+    "yCFWzyXMZAaP6vHc3umT5HpKvagg", "S1s8dgM4PUx2yxCLoKT3jAfBiGhL",
+    "sjtyi2PgJEU3ivQeBYeM969WZJ2n", "PJNyPHreKtt6vJCQTnb7nDHFqsjr",
+    "CWCuDYbmC39XUoxCYs8jvZk6YVFY", "5AQfA8btDtVHp6Dg3bT5iKjEgtqM",
+    "y7oBETbXpYC7arWcXmhsKK8ZQmH6", "PnbiHeNa8jrQagHvih1yJfBcVCUr",
+    "oMKThgLxaoSRF8nGS6iCi1vN9yqo", "4Yamfr48koi4RbzTEJjMLKhqWopG",
 ]
 
 BASE_LOCAL = "/content/campaign_v23_12"
@@ -104,12 +111,14 @@ DIR_REPO = "/content/trader_repo"
 PROXY_STATE_FILE = os.path.join(BASE_LOCAL, "proxy_state.json")
 UNKNOWN_FILE_LOCAL = os.path.join(BASE_LOCAL, "user_unknowns_acumulado.csv")
 MAIL_FROM_FILE_LOCAL = "mail_from_variations.txt"
-SAIDA_ACEITES = "/content/aceites_finais.csv"
+SAIDA_ACEITES = "/content/aceitos_finais.csv"
 SAIDA_UNKNOWN = "/content/user_unknowns_final.csv"
-SAIDA_REJEICAOES = "/content/rejeicoes_finais.csv"
+SAIDA_REJEICOES = "/content/rejeicoes_finais.csv"
 DESEC_LOG = os.path.join(BASE_LOCAL, "desec_requests.log")
 SMTP_RAW_LOG = os.path.join(LOG_DIR, "smtp_raw.txt")
-LOG_FILE = os.path.join(LOG_DIR, "debug.log")
+LOG_FILE = os.path.join(LOG_DIR, "log.txt")
+SMTP_LOG = os.path.join(LOG_DIR, "smtp.txt")
+DEBUG_LOG = os.path.join(LOG_DIR, "debug.txt")
 
 CP_FASES = os.path.join(BASE_LOCAL, "cp_fases.json")
 CP_PROVEDORES = os.path.join(BASE_LOCAL, "cp_provedores.json")
@@ -172,7 +181,7 @@ IP_BUDGET_POR_PROVEDOR = 1000
 SSH_CONNECT_TIMEOUT = 15
 SSH_TUNNEL_TIMEOUT = 15
 
-# CORREÇÃO V23.12: Timeouts reduzidos para evitar bloqueio
+# CORREÇÃO V23.12: Timeouts reduzidos
 SMTP_EHLO_TIMEOUT = 15
 SMTP_RCPT_TIMEOUT = 20
 SMTP_DATA_TIMEOUT = 60
@@ -192,9 +201,10 @@ TAXA_SUCESSO_AUMENTAR = 0.90
 MAX_FALHAS_SEGUIDAS_CONTA = 5
 ARACLOUD_MGR_SINGLETON = None
 
-# CORREÇÃO V23.12: Versão do proxy atualizada
+# CORREÇÃO V23.12: Versão do proxy
 VP_VERSION = "vp3-bindroute-20261202"
 MONITOR_ROTATION_COOLDOWN = 120
+EMAILS_JANELA_ENVIO = 200
 
 PROVEDORES_66_TESTADOS = {
     "gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "aol.com",
@@ -530,7 +540,7 @@ class CheckpointManager:
             except Exception:
                 pass
 
-CHECKPOINT = Checkpoint()
+CHECKPOINT = CheckpointManager()
 
 # ============================================================================
 # LOGGING
@@ -547,7 +557,7 @@ def dizer(msg):
 def debug_log(msg):
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
+        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
             f.write("[" + datetime.now().isoformat() + "] " + str(msg) + "\n")
     except Exception:
         pass
@@ -828,7 +838,7 @@ def desec_put_com_retry(url, headers, payload, domain, max_retries=5):
                 except Exception:
                     wait = DESEC_BACKOFF_BASE
                 wait = int(DESEC_BACKOFF_BASE * (DESEC_BACKOFF_MULTIPLIER ** tentativa))
-                # CORREÇÃO V23.12: jitter para evitar thundering herd
+                # CORREÇÃO V23.12: jitter
                 wait += random.uniform(0, 5)
                 dizer(" Rate limit deSEC (tentativa " + str(tentativa + 1) + "/" + str(max_retries) + "). A esperar " + str(int(wait)) + "s...")
                 time.sleep(wait + 1)
@@ -1525,7 +1535,7 @@ class AracloudManager:
             time.sleep(3 * (tentativa + 1))
         return None
 
-    # CORREÇÃO V23.12: Proxy vp3 - espera configuração completa de rota
+    # CORREÇÃO V23.12: Proxy vp3
     def _garantir_proxy_vm(self, ssh_client, forcar=False):
         if ssh_client is None:
             return False
@@ -1567,7 +1577,7 @@ class AracloudManager:
                 debug_log("configurar_iface_vm: interface nao encontrada para MAC " + mac)
                 return False
 
-            # CORREÇÃO V23.12: Configuração completa - IP + rota + regra
+            # CORREÇÃO V23.12: Configuração completa
             cmds = [
                 "sudo ip link set " + iface_out + " up",
                 "sudo ip addr flush dev " + iface_out,
@@ -1601,7 +1611,7 @@ class AracloudManager:
         except Exception:
             pass
 
-    # CORREÇÃO V23.12: Verificação de egresso REAL via ifconfig.me
+    # CORREÇÃO V23.12: Verificação de egresso REAL
     def _verificar_egresso(self, ssh_client, ip_esperado):
         if ssh_client is None:
             return False
@@ -2019,7 +2029,7 @@ class AracloudManager:
         return workers
 
 # ============================================================================
-# PROXY SCRIPT vp3 (CORREÇÃO V23.12: bind + route)
+# PROXY SCRIPT vp3 (CORREÇÃO V23.12)
 # ============================================================================
 VP_SCRIPT = r'''import socket, sys, os, threading, time, ssl
 FD_IN, FD_OUT, FD_ERR = 0, 1, 2
@@ -2266,7 +2276,7 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     canal = None
     connection_method = None
 
-    # TENTATIVA 1: Proxy vp3 na VM (usa bind correto)
+    # TENTATIVA 1: Proxy vp3 na VM
     try:
         smtp_log_raw(worker_id, ip, provedor, "ARACLOUD " + str(ip) + " -> " + mx_host + ":25 (proxy vp3 bind)")
         canal = proxy_canal_smtp(ssh_client, mx_host, 25, ip, timeout, worker_id, provedor)
@@ -2850,8 +2860,8 @@ def registrar_aceite(email, provedor, conta_id, mx_host):
 def registrar_rejeicao(email, provedor, smtp_code, smtp_message):
     try:
         with REJEICOES_FILE_LOCK:
-            file_exists = os.path.exists(SAIDA_REJEICAOES)
-            with open(SAIDA_REJEICAOES, "a", encoding="utf-8", newline="") as f:
+            file_exists = os.path.exists(SAIDA_REJEICOES)
+            with open(SAIDA_REJEICOES, "a", encoding="utf-8", newline="") as f:
                 writer = csv.writer(f)
                 if not file_exists:
                     writer.writerow(["email", "provedor", "smtp_code", "smtp_message", "timestamp"])
@@ -3455,7 +3465,7 @@ def keep_alive_thread():
 
 def upload_smtp_raw_periodico():
     while GLOBAL.get("monitor_running"):
-        time.sleep(SMTP_RAW_UPLOAD_INTERVAL if 'SMTP_RAW_UPLOAD_INTERVAL' in globals() else 300)
+        time.sleep(300)
         try:
             if os.path.exists(SMTP_RAW_LOG):
                 api = HfApi(token=HF_TOKEN)
