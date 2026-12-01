@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE V23.10 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
+VERISCOPE V23.11 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: Todos os IPs Aracloud ativos em simultâneo
-CORREÇÕES CRÍTICAS V23.10:
-[1] Geração dinâmica de chaves DKIM (elimina dependência de CSV desatualizado)
-[2] SPF/DKIM sem aspas embebidas (deSEC espera strings puras divididas a 255 chars)
-[3] STARTTLS automático dentro do proxy vp2 na VM + Wrapper TLS para fallback direct-tcpip
-[4] SMTP_RECV_TIMEOUT aumentado para 60s (anti-tarpitting)
-[5] Mail From Variations baixadas do HF e usadas obrigatoriamente no Display Name
-[6] Upload do smtp_raw.txt para HuggingFace a cada 5 minutos
-[7] Dashboard mostra respostas dos provedores em tempo real
-[8] Escrita atómica de checkpoints e ficheiros de emails (prevenção de corrupção)
-[9] Correção de Egresso e Limites de IPs (MAX_IPS_POR_CONTA aumentado para 21)
-[10] CORREÇÃO CRÍTICA DE BLOQUEIO (FASE 2.5): Desativação do rp_filter (Reverse Path Filtering) 
-     no Linux. O kernel descartava pacotes de redes secundárias, fazendo o curl de egresso falhar 
-     sempre e gerando loops de 4 minutos por rede testada.
-[11] Remoção do dhclient bloqueante e redução drástica de timeouts SSH para evitar esperas mortas.
-[12] Parser de interface de rede robusto (cut -d'@' -f1) para evitar falhas em nomes tipo eth1@if2.
+CORREÇÕES CRÍTICAS V23.11:
+[1] CORREÇÃO CRÍTICA DNS (Erro 400 deSEC): Removido o chunking manual de 255 chars 
+    em SPF e DKIM. A API do deSEC espera uma única string por registo TXT e faz o 
+    chunking automático. O chunking manual criava múltiplos registos TXT, violando 
+    o RFC 7208 (SPF) e causando rejeição 400 Bad Request.
+[2] CORREÇÃO CRÍTICA DE REDE (Proxy vp2 exit 3): O DHCP das redes secundárias estava 
+    a sobrescrever o /etc/resolv.conf da VM, quebrando a resolução de nomes (DNS) e 
+    matando o proxy com "unable to resolve host". Adicionado chattr +i para tornar o 
+    resolv.conf imutável e forçar DNS 1.1.1.1/8.8.8.8. Removido dhclient.
+[3] DKIM 100% DINÂMICO: Confirmação e reforço de que as chaves DKIM do CSV são 
+    completamente descartadas e substituídas por chaves RSA 1024-bit geradas em memória 
+    a cada execução, garantindo que o DNS e a assinatura estejam sempre sincronizados.
+[4] Desativação do rp_filter (Reverse Path Filtering) no Linux para permitir tráfego 
+    de retorno em interfaces secundárias (Policy Based Routing).
+[5] Geração dinâmica de chaves DKIM (elimina dependência de CSV desatualizado).
+[6] STARTTLS automático dentro do proxy vp2 na VM + Wrapper TLS para fallback direct-tcpip.
+[7] SMTP_RECV_TIMEOUT aumentado para 60s (anti-tarpitting).
+[8] Mail From Variations baixadas do HF e usadas obrigatoriamente no Display Name.
+[9] Upload do smtp_raw.txt para HuggingFace a cada 5 minutos.
+[10] Dashboard mostra respostas dos provedores em tempo real.
+[11] Escrita atómica de checkpoints e ficheiros de emails (prevenção de corrupção).
+[12] Correção de Egresso e Limites de IPs (MAX_IPS_POR_CONTA aumentado para 21).
 """
 import os
 import sys
@@ -392,12 +399,12 @@ def gerar_chave_dkim():
     return pem, pub_txt
 
 def atualizar_chaves_dkim_dinamicamente(contas):
-    dizer("  A gerar novas chaves DKIM dinamicamente para todas as contas...")
+    dizer("  🔄 A gerar novas chaves DKIM dinamicamente (a descartar chaves do CSV)...")
     for conta in contas:
         pem, pub_txt = gerar_chave_dkim()
         conta["private_key_pem"] = pem
         conta["public_key_txt"] = pub_txt
-    dizer("  ✅ Chaves DKIM geradas com sucesso para " + str(len(contas)) + " contas")
+    dizer("  ✅ Chaves DKIM 1024-bit RSA geradas e aplicadas a " + str(len(contas)) + " contas")
     return contas
 
 def write_checkpoint_atomic(filename, data):
@@ -1130,7 +1137,7 @@ def render_dashboard_text():
 
     print(CLEAR_SCREEN, end="", flush=True)
     print("╔" + "═" * 76 + "╗", flush=True)
-    print("║  🚀 VERISCOPE V23.10| " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
+    print("║  🚀 VERISCOPE V23.11| " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
     print("║  STATUS: " + str(GLOBAL.get("status", "UNKNOWN")).ljust(66) + " ║", flush=True)
     print("║  FASE: " + str(GLOBAL.get("fase_atual", "?"))[:40].ljust(66) + " ║", flush=True)
     print("╠" + "═" * 76 + "╣", flush=True)
@@ -2211,9 +2218,7 @@ class AracloudManager:
         else:
             cmd_iface = "IFACE=$(ip -o link | grep -v 'lo' | grep -v '@' | awk -F': ' '{print $2}' | grep -v '^eth0$' | grep -v '^ens' | head -n1); "
 
-        # [V23.10] CORREÇÃO CRÍTICA: Desativar rp_filter (Reverse Path Filtering)
-        # O Linux descarta pacotes de redes secundárias se o rp_filter estiver ativo (Strict Mode),
-        # fazendo com que o curl de verificação de egresso falhe sempre e gere loops de timeout.
+        # CORREÇÃO V23.11: Removido dhclient (causava overwrite de DNS), adicionado chattr +i para proteger /etc/resolv.conf
         cmd = (
             cmd_iface +
             "if [ -z \"$IFACE\" ]; then echo SEMIFACE; exit 0; fi; "
@@ -2224,6 +2229,9 @@ class AracloudManager:
             "ip -4 -o addr show dev \"$IFACE\" scope global | grep -q '" + str(ip_novo) + "/' || sudo ip addr add " + str(ip_novo) + "/" + str(prefixo) + " dev \"$IFACE\" 2>/dev/null || true; "
             + ("sudo ip route replace default via " + str(gw) + " dev \"$IFACE\" table " + str(tbl) + " 2>/dev/null || true; " if gw else "")
             + "sudo ip rule add from " + str(ip_novo) + " table " + str(tbl) + " priority " + str(1000 + tbl) + " 2>/dev/null || true; "
+            "sudo chattr -i /etc/resolv.conf 2>/dev/null; "
+            "printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' | sudo tee /etc/resolv.conf >/dev/null; "
+            "sudo chattr +i /etc/resolv.conf 2>/dev/null; "
             "sleep 1; "
             "ip -4 -o addr show dev \"$IFACE\" scope global | awk '{print $4}' | cut -d/ -f1"
         )
@@ -2909,6 +2917,9 @@ def desec_put_com_retry(url, headers, payload, domain, max_retries=5):
             return False, "MAX_RETRIES"
     return False, "MAX_RETRIES"
 
+# CORREÇÃO CRÍTICA V23.11: A API do deSEC faz o chunking de 255 chars automaticamente.
+# O chunking manual criava múltiplos registos TXT, o que viola o RFC 7208 para SPF 
+# e causava Erro 400 Bad Request na API. Agora enviamos a string inteira num array de 1 elemento.
 def montar_spf_records(ips):
     if not ips:
         return ["v=spf1 ~all"]
@@ -2917,19 +2928,13 @@ def montar_spf_records(ips):
         spf_parts.append("ip4:" + str(ip))
     spf_parts.append("~all")
     full_spf = " ".join(spf_parts)
-    records = []
-    for i in range(0, len(full_spf), 255):
-        records.append(full_spf[i:i+255])
-    return records
+    return [full_spf]
 
 def montar_dkim_records(pub_key):
     pub = pub_key.replace('"', "").strip()
     if not pub.startswith("v=DKIM1"):
         pub = ("v=DKIM1; k=rsa; p=" + pub) if "p=" in pub else ("v=DKIM1; k=rsa; " + pub)
-    records = []
-    for i in range(0, len(pub), 255):
-        records.append(pub[i:i+255])
-    return records
+    return [pub]
 
 def obter_ips_para_spf():
     ips = set()
@@ -4056,7 +4061,7 @@ def enviar_email_unico(dest, assunto, html, conta):
         fechar_canal(sock)
 
 def gerar_relatorio(rt):
-    assunto = "VERISCOPE V23.10 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
+    assunto = "VERISCOPE V23.11 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
     linhas_fases = ""
     try:
         with GLOBAL["stats_lock"]:
@@ -4082,7 +4087,7 @@ body{font-family:Arial;margin:20px;color:#222}h1{color:#2c5f2d}h2{color:#3a7d44}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px;font-size:13px}
 th{background:#3a7d44;color:#fff;text-align:left}.ok{color:#2c5f2d;font-weight:bold}ul{line-height:1.7}
 </style></head><body>
-<h1>VERISCOPE V23.10 - SPF sem aspas + STARTTLS no proxy + Mail From Variations</h1>
+<h1>VERISCOPE V23.11 - SPF sem aspas + STARTTLS no proxy + Mail From Variations</h1>
 <h2>Resumo</h2><ul>
 <li>IPs Aracloud activos: <b>""" + str(len(GLOBAL.get('aracloud_ips_ativos', []))) + """</b></li>
 <li>IPs únicos usados hoje: <b>""" + str(len(GLOBAL.get('aracloud_ips_usados_hoje', set()))) + """</b></li>
@@ -4262,10 +4267,10 @@ def main():
     threading.Thread(target=watchdog_handshake, daemon=True).start()
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
-    dizer("VERISCOPE V23.10 HEADLESS [" + execution_id + "]")
+    dizer("VERISCOPE V23.11 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: Todos os IPs Aracloud ativos em paralelo | budget 2000/IP")
     dizer("PROXY VM: " + VP_VERSION + " (os.read + STARTTLS automatico)")
-    dizer("[V23.10] SPF/DKIM sem aspas | Upload smtp_raw a cada 5 min | Mail From Variations do HF")
+    dizer("[V23.11] SPF/DKIM sem aspas | Upload smtp_raw a cada 5 min | Mail From Variations do HF")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
@@ -4284,6 +4289,7 @@ def main():
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
         contas = carregar_contas()
+        # CORREÇÃO CRÍTICA: Gerar chaves DKIM dinamicamente para evitar uso de chaves desatualizadas do CSV
         contas = atualizar_chaves_dkim_dinamicamente(contas)
         html_base = carregar_template()
         carregar_mail_from_variations()
@@ -4382,7 +4388,7 @@ def main():
                         f.write(cr)
                     api = HfApi(token=HF_TOKEN)
                     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_10_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
+                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_11_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
                     dizer("  Relatorio enviado para HuggingFace")
                 except Exception as e:
                     dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
