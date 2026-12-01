@@ -20,9 +20,50 @@ import socket
 import json
 import tempfile
 import base64
+import random
+import logging
+import warnings
+import threading
+import resource
+import re
+import gc
+import csv
+import hashlib
+import concurrent.futures
+import traceback
+import glob
+import shutil
+from datetime import datetime, timezone, timedelta
+from email.message import EmailMessage
+from email.utils import make_msgid, format_datetime
+from collections import defaultdict, deque
+from itertools import islice
+from urllib.parse import urlparse, urlunparse
+
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
+
+import requests
+import dns.resolver
+import dkim
+import psutil
+import pyarrow.parquet as pq
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+try:
+    import socks
+except ImportError:
+    import subprocess
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pysocks"])
+    import socks
+
+try:
+    import paramiko
+except ImportError:
+    import subprocess
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "paramiko"])
+    import paramiko
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
@@ -35,7 +76,6 @@ os.environ["HF_HUB_ETAG_TIMEOUT"] = "60"
 os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "120"
 os.environ["PYTHONUNBUFFERED"] = "1"
 
-import subprocess
 def install_packages():
     packages = ["requests", "dnspython", "dkimpy", "cryptography", "pandas", "pyarrow", "huggingface_hub", "psutil", "pysocks", "paramiko"]
     for pkg in packages:
@@ -46,34 +86,10 @@ def install_packages():
 
 install_packages()
 
-import logging
 for _lg in ["huggingface_hub", "datasets", "fsspec", "httpx", "pyarrow", "urllib3", "asyncio", "filelock", "paramiko"]:
     logging.getLogger(_lg).setLevel(logging.ERROR)
-import warnings
+
 warnings.filterwarnings("ignore")
-
-import threading, resource, re, gc, csv, hashlib
-import concurrent.futures, traceback, glob, shutil
-from datetime import datetime, timezone, timedelta
-from email.message import EmailMessage
-from email.utils import make_msgid, format_datetime
-from collections import defaultdict, deque
-from itertools import islice
-from urllib.parse import urlparse, urlunparse
-import requests, dns.resolver, dkim, psutil
-import pyarrow.parquet as pq
-from huggingface_hub import HfApi, hf_hub_download, snapshot_download
-
-try:
-    import socks
-except ImportError:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pysocks"])
-    import socks
-
-try:
-    import paramiko
-except ImportError:
-    paramiko = None
 
 threading.stack_size(256 * 1024)
 try:
@@ -119,6 +135,7 @@ USAR_SNAPSHOT_PRIMEIRO = True
 SMTP_TIMEOUT = 15
 SMTP_TIMEOUT_ASIATICO = 30
 SMTP_RECV_TIMEOUT = 60
+
 DESEC_TTL = 900
 DESEC_CHUNK = 150
 MAX_SPF_IPS = 250
@@ -128,21 +145,26 @@ ESPERA_POOL_ANTES_ENVIO = 300
 MAX_RETRY_ATTEMPTS = 4
 RETRY_BACKOFF_BASE = 30
 RETRY_BACKOFF_MULTIPLIER = 2.0
+
 RATE_BASELINE_EMAILS_MIN = 60
 RATE_REDUCAO_POR_ERRO = 0.15
 RATE_RECUPERACAO_POR_SUCESSO = 0.05
 RATE_MINIMO = 5
+
 CHECKPOINT_SAVE_INTERVAL = 1000
 CHECKPOINT_TIME_INTERVAL = 3600
+
 DESEC_MIN_DELAY = 5.0
 DESEC_BACKOFF_BASE = 30
 DESEC_BACKOFF_MULTIPLIER = 2.0
+
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
 MAX_IPS_POR_CONTA = 3
 MAX_IPS_UNICOS_POR_DIA = 20
-IP_BUDGET_POR_PROVEDOR = 2000
+IP_BUDGET_POR_PROVEDOR = 1000
 SSH_CONNECT_TIMEOUT = 20
 SSH_TUNNEL_TIMEOUT = 15
+
 GREYLIST_DELAY_1 = 120
 GREYLIST_DELAY_2 = 240
 GREYLIST_MAX_TENTATIVAS = 3
@@ -150,11 +172,11 @@ RATE_REDUCAO_452 = 0.75
 RATE_INCREM_SUCESSO = 5
 TAXA_SUCESSO_AUMENTAR = 0.90
 MAX_FALHAS_SEGUIDAS_CONTA = 3
+
 ARACLOUD_MGR_SINGLETON = None
 SMTP_RAW_UPLOAD_INTERVAL = 300
 VP_VERSION = "vp2-starttls-20261128"
 
-# [V23.7] PROXY COM STARTTLS AUTOMÁTICO
 VP_SCRIPT = r'''
 import socket, sys, os, threading, time, ssl
 FD_IN, FD_OUT, FD_ERR = 0, 1, 2
@@ -188,7 +210,6 @@ try:
     log("ligado a " + mx + ":" + str(porta))
 except Exception as e:
     log("FALHA connect/bind: " + repr(e)); bye(3)
-
 try:
     s.settimeout(15)
     banner = s.recv(4096).decode(errors="ignore")
@@ -230,7 +251,6 @@ try:
 except Exception as e:
     log("Erro no handshake/STARTTLS: " + repr(e) + " - continuando em claro")
     s.settimeout(None)
-
 stop = threading.Event()
 def rx():
     try:
@@ -246,7 +266,6 @@ def rx():
         try: s.shutdown(socket.SHUT_RDWR)
         except Exception: pass
         bye(0)
-
 def tx():
     try:
         while not stop.is_set():
@@ -260,7 +279,6 @@ def tx():
         stop.set()
         try: s.shutdown(socket.SHUT_RDWR)
         except Exception: pass
-
 threading.Thread(target=rx, daemon=True).start()
 threading.Thread(target=tx, daemon=True).start()
 log("READY")
@@ -385,7 +403,6 @@ def gerar_chave_dkim():
         format=serialization.PrivateFormat.TraditionalOpenSSL,
         encryption_algorithm=serialization.NoEncryption()
     ).decode('utf-8')
-    
     public_key = private_key.public_key().public_bytes(
         encoding=serialization.Encoding.DER,
         format=serialization.PublicFormat.SubjectPublicKeyInfo
@@ -396,12 +413,12 @@ def gerar_chave_dkim():
 
 def atualizar_chaves_dkim_dinamicamente(contas):
     """Substitui as chaves do CSV por chaves frescas geradas no momento da execução."""
-    dizer("  A gerar novas chaves DKIM dinamicamente para todas as contas...")
+    print("  A gerar novas chaves DKIM dinamicamente para todas as contas...", flush=True)
     for conta in contas:
         pem, pub_txt = gerar_chave_dkim()
         conta["private_key_pem"] = pem
         conta["public_key_txt"] = pub_txt
-    dizer("  ✅ Chaves DKIM geradas com sucesso para " + str(len(contas)) + " contas")
+    print("  ✅ Chaves DKIM geradas com sucesso para " + str(len(contas)) + " contas", flush=True)
     return contas
 
 # ============================================================
@@ -409,7 +426,7 @@ def atualizar_chaves_dkim_dinamicamente(contas):
 # ============================================================
 def write_checkpoint_atomic(filename, data):
     """Escreve dados num ficheiro de forma atómica para prevenir corrupção."""
-    json_data = json.dumps(data, indent=2)
+    json_data = json.dumps(data, indent=2, ensure_ascii=False)
     dir_name = os.path.dirname(filename) or "."
     with tempfile.NamedTemporaryFile(mode='w', dir=dir_name, delete=False, encoding='utf-8') as tmp:
         tmp.write(json_data)
@@ -493,11 +510,15 @@ class CheckpointManager:
     def _salvar_um(self, nome):
         try:
             path = self.paths[nome]
-            tmp = path + ".tmp"
+            dir_name = os.path.dirname(path) or "."
+            json_data = json.dumps(self.states[nome], indent=2, ensure_ascii=False)
             with GLOBAL_FILEWRITE_SEMAPHORE:
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self.states[nome], f, indent=2, ensure_ascii=False)
-                os.replace(tmp, path)
+                with tempfile.NamedTemporaryFile(mode='w', dir=dir_name, delete=False, encoding='utf-8') as tmp:
+                    tmp.write(json_data)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    tmp_path = tmp.name
+                os.replace(tmp_path, path)
             return True
         except Exception as e:
             debug_log("checkpoint salvar " + nome + ": " + str(e))
@@ -544,7 +565,7 @@ class CheckpointManager:
 
     def obter_provedores_baixados(self):
         with self.locks["provedores"]:
-            return [p for p, info in self3.states["provedores"].items() if info.get("concluido")]
+            return [p for p, info in self.states["provedores"].items() if info.get("concluido")]
 
     def salvar_smtp_stats(self, stats_dict):
         with self.locks["smtp"]:
@@ -1479,8 +1500,8 @@ def listar_ficheiros_repo():
         try:
             with GLOBAL_HF_SEMAPHORE:
                 todos = list(api.list_repo_files(HF_TRADER_REPO, repo_type="dataset"))
-            GLOBAL["repo_files_cache"] = todos
-            return todos
+                GLOBAL["repo_files_cache"] = todos
+                return todos
         except Exception as e:
             ultima = e
             debug_log("list_repo_files tentativa " + str(tentativa + 1) + ": " + str(e)[:200])
@@ -1663,7 +1684,6 @@ def processar_provedor_emails(args):
                 return prov, n
             except Exception:
                 pass
-    
     path = os.path.join(DIR_EMAILS, prov + ".txt")
     temp_path = path + ".tmp"
     seen = set()
@@ -1739,10 +1759,7 @@ def processar_provedor_emails(args):
                             pass
                 fout.flush()
                 os.fsync(fout.fileno())
-        
-        # Escrita atómica do ficheiro de emails
-        os.replace(temp_path, path)
-        
+                os.replace(temp_path, path)
     except Exception as e:
         debug_log("processar " + str(prov) + ": " + str(e)[:200])
         try:
@@ -1755,7 +1772,6 @@ def processar_provedor_emails(args):
         except Exception:
             pass
         return prov, 0
-
     if total > 0:
         CHECKPOINT.registrar_provedor_baixado(prov, total, ok_pq)
         with GLOBAL["stats_lock"]:
@@ -1857,17 +1873,17 @@ def gerar_ficheiros_finais():
     try:
         with GLOBAL["aceites_lock"]:
             aceites_set = set(GLOBAL.get("aceites_emails", set()))
-        if not os.path.exists(SAIDA_ACEITES):
-            with open(SAIDA_ACEITES, "w", encoding="utf-8", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["email", "provedor", "conta_id", "mx_host", "timestamp"])
-        ts = datetime.now().isoformat()
-        for email in aceites_set:
-            with ACEITES_FILE_LOCK:
-                with open(SAIDA_ACEITES, "a", encoding="utf-8", newline="") as f:
+            if not os.path.exists(SAIDA_ACEITES):
+                with open(SAIDA_ACEITES, "w", encoding="utf-8", newline="") as f:
                     writer = csv.writer(f)
-                    writer.writerow([email, "", "", "", ts])
-        dizer("  Aceites: " + "{:,}".format(len(aceites_set)))
+                    writer.writerow(["email", "provedor", "conta_id", "mx_host", "timestamp"])
+            ts = datetime.now().isoformat()
+            for email in aceites_set:
+                with ACEITES_FILE_LOCK:
+                    with open(SAIDA_ACEITES, "a", encoding="utf-8", newline="") as f:
+                        writer = csv.writer(f)
+                        writer.writerow([email, "", "", "", ts])
+            dizer("  Aceites: " + "{:,}".format(len(aceites_set)))
     except Exception as e:
         dizer("  ERRO ao gerar ficheiro de aceites: " + str(e))
     try:
@@ -2603,7 +2619,7 @@ def abrir_canal_smtp_aracloud(ssh_client, mx_host, porta=25, timeout=None):
             canal._vp_sem = sem
         except Exception:
             sem.release()
-        return canal
+            return canal
     except Exception as e:
         debug_log("abrir_canal_smtp_aracloud " + str(mx_host) + ": " + str(e)[:160])
         sem.release()
@@ -2630,8 +2646,93 @@ def fechar_canal(canal):
 # ============================================================
 # PATCH 3: Refatoração da Lógica de Controlo de TLS e Fallback
 # ============================================================
+class SSLChannelWrapper:
+    """Embrulha um paramiko.Channel para suportar TLS via MemoryBIO,
+    já que o Channel nao tem fileno() e ssl.wrap_socket() falha nele."""
+    def __init__(self, channel, server_hostname, handshake_timeout=20):
+        self._channel = channel
+        ctx = criar_contexto_tls()
+        self._incoming = ssl.MemoryBIO()
+        self._outgoing = ssl.MemoryBIO()
+        self._sslobj = ctx.wrap_bio(self._incoming, self._outgoing, server_hostname=server_hostname)
+        self._handshake_timeout = handshake_timeout
+        self._fazer_handshake()
+
+    def _escoar_saida(self):
+        data = self._outgoing.read()
+        if data:
+            try:
+                self._channel.sendall(data)
+            except (OSError, EOFError):
+                return
+
+    def _alimentar_entrada(self, timeout):
+        self._channel.settimeout(timeout)
+        try:
+            data = self._channel.recv(65536)
+        except socket.timeout:
+            raise
+        if not data:
+            self._incoming.write_eof()
+        else:
+            self._incoming.write(data)
+
+    def _fazer_handshake(self):
+        fim = time.time() + self._handshake_timeout
+        while True:
+            try:
+                self._sslobj.do_handshake()
+                self._escoar_saida()
+                return
+            except ssl.SSLWantReadError:
+                self._escoar_saida()
+                restante = max(1.0, fim - time.time())
+                self._alimentar_entrada(restante)
+            except ssl.SSLWantWriteError:
+                self._escoar_saida()
+            except ssl.SSLError as e:
+                try:
+                    self._channel.close()
+                except Exception:
+                    pass
+                raise
+
+    def sendall(self, data):
+        self._sslobj.write(data)
+        self._escoar_saida()
+
+    def recv(self, n=65536):
+        while True:
+            try:
+                return self._sslobj.read(n)
+            except ssl.SSLWantReadError:
+                restante = self._channel.gettimeout() or SMTP_RECV_TIMEOUT
+                self._alimentar_entrada(restante)
+                self._escoar_saida()
+
+    def settimeout(self, t):
+        try:
+            self._channel.settimeout(t)
+        except Exception:
+            pass
+
+    def gettimeout(self):
+        try:
+            return self._channel.gettimeout()
+        except Exception:
+            return None
+
+    def close(self):
+        try:
+            self._sslobj.unwrap()
+        except Exception:
+            pass
+        try:
+            self._channel.close()
+        except Exception:
+            pass
+
 def _canal_suporta_tls(sock):
-    # Agora sempre True, pois tratamos tanto socket quanto paramiko.Channel via SSLChannelWrapper
     return True
 
 def _ler_banner_com_deadline(canal, timeout_total=20):
@@ -2658,7 +2759,6 @@ def _ler_banner_com_deadline(canal, timeout_total=20):
 def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip = worker_ctx.get("ip") if worker_ctx else None
     ssh_client = worker_ctx.get("ssh_client") if worker_ctx else None
-    ip_prim = worker_ctx.get("ip_primario") or ip
     worker_id = worker_ctx.get("worker_id") if worker_ctx else "---"
     if not ssh_client:
         smtp_log_raw(worker_id, ip, provedor, "🛑 sem ssh_client - nao e possivel ligar")
@@ -2674,42 +2774,21 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
             banner = _ler_banner_com_deadline(canal, timeout_total=max(10, timeout))
             smtp_log_raw(worker_id, ip, provedor, "    Banner: " + str(banner)[:90])
             if banner and banner.startswith("220"):
-                return canal, banner, "aracloud"
-        fechar_canal(canal)
-        canal = None
-        with GLOBAL["stats_lock"]:
-            GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
+                return canal, banner, "aracloud_proxy"
+            fechar_canal(canal)
+            canal = None
     except Exception as e:
         smtp_log_raw(worker_id, ip, provedor, "    ERRO proxy " + str(ip) + ": " + str(e)[:110])
         fechar_canal(canal)
         canal = None
-    try:
-        smtp_log_raw(worker_id, ip, provedor, "    ↪ FALLBACK direct-tcpip (egresso=" + str(ip_prim) + ")")
-        canal = abrir_canal_smtp_aracloud(ssh_client, mx_host, 25, timeout)
-        if canal is None:
-            return None, None, "canal_falhou"
-        banner = _ler_banner_com_deadline(canal, timeout_total=max(10, timeout))
-        smtp_log_raw(worker_id, ip, provedor, "    Banner(fallback): " + str(banner)[:90])
-        if banner and banner.startswith("220"):
-            with GLOBAL["stats_lock"]:
-                GLOBAL["hs_fallback_direct"] = GLOBAL.get("hs_fallback_direct", 0) + 1
-            return canal, banner, "aracloud_direct"
-        fechar_canal(canal)
-        with GLOBAL["stats_lock"]:
-            GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
-        return None, None, "banner_invalido"
-    except socket.timeout:
-        smtp_log_raw(worker_id, ip, provedor, "    TIMEOUT em " + mx_host + " via " + str(ip))
-        fechar_canal(canal)
-        with GLOBAL["stats_lock"]:
-            GLOBAL["hs_fail_timeout"] = GLOBAL.get("hs_fail_timeout", 0) + 1
-        return None, None, "timeout"
-    except Exception as e:
-        smtp_log_raw(worker_id, ip, provedor, "    ERRO fallback " + str(ip) + ": " + str(e)[:110])
-        fechar_canal(canal)
-        with GLOBAL["stats_lock"]:
-            GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
-        return None, None, "erro"
+
+    # SEM FALLBACK para direct-tcpip: o worker deste IP falha esta tentativa
+    # e tenta de novo (outro MX, ou a mesma conexao mais tarde) - nunca sai
+    # por um IP diferente do que lhe foi atribuido.
+    with GLOBAL["stats_lock"]:
+        GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
+    smtp_log_raw(worker_id, ip, provedor, "    ❌ proxy vp2 falhou - sem fallback para outro IP, a desistir desta tentativa")
+    return None, None, "proxy_falhou"
 
 def obter_socket_para_mx(mx_list, provedor, worker_ctx):
     if not mx_list:
@@ -2825,9 +2904,7 @@ def desec_put_com_retry(url, headers, payload, domain, max_retries=5):
             return False, "MAX_RETRIES"
     return False, "MAX_RETRIES"
 
-# [V23.7] FUNÇÕES SPF/DKIM SEM ASPAS EMBEBIDAS
 def montar_spf_records(ips):
-    """Retorna lista de strings para o campo 'records' do deSEC. Sem aspas."""
     if not ips:
         return ["v=spf1 ~all"]
     spf_parts = ["v=spf1"]
@@ -2841,7 +2918,6 @@ def montar_spf_records(ips):
     return records
 
 def montar_dkim_records(pub_key):
-    """Retorna lista de strings para o campo 'records' do deSEC. Sem aspas."""
     pub = pub_key.replace('"', "").strip()
     if not pub.startswith("v=DKIM1"):
         pub = ("v=DKIM1; k=rsa; p=" + pub) if "p=" in pub else ("v=DKIM1; k=rsa; " + pub)
@@ -3245,13 +3321,11 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
                 GLOBAL["hs_fail_reject"] = GLOBAL.get("hs_fail_reject", 0) + 1
             smtp_log_raw(worker_id, worker_ip, provedor, "  🛑 EHLO REJEITADO: " + ehlo_text[:120])
             return sock, False
-        
-        # PATCH 3: Lógica de TLS unificada para sockets e canais Paramiko
+
         if "STARTTLS" in ehlo_text.upper() and _canal_suporta_tls(sock):
             smtp_log_raw(worker_id, worker_ip, provedor, "  🔐 Tentando STARTTLS...")
             sock.sendall(b"STARTTLS\r\n")
             tls_resp = recv_smtp(sock)
-            
             if tls_resp and tls_resp[0].startswith("220"):
                 try:
                     is_channel = False
@@ -3260,7 +3334,6 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
                         is_channel = isinstance(sock, _pk.Channel)
                     except Exception:
                         pass
-                    
                     if is_channel:
                         sock = SSLChannelWrapper(sock, server_hostname=mx_host)
                         connection_method = "fallback"
@@ -3268,7 +3341,6 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
                         ctx = criar_contexto_tls()
                         sock = ctx.wrap_socket(sock, server_hostname=mx_host)
                         connection_method = "proxy"
-
                     sock.sendall(("EHLO " + ehlo + "\r\n").encode())
                     recv_smtp(sock)
                     smtp_log_raw(worker_id, worker_ip, provedor, "  🔐 TLS estabelecido via " + connection_method)
@@ -3283,12 +3355,12 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
                 with GLOBAL["stats_lock"]:
                     GLOBAL["hs_fail_reject"] = GLOBAL.get("hs_fail_reject", 0) + 1
                 return sock, False
-                
     except Exception as e:
         smtp_log_raw(worker_id, worker_ip, provedor, "  💥 Handshake excecao: " + repr(e)[:140])
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return sock, False
+    return sock, True
 
 def smoke_test_um_ip(worker_ctx):
     wid = worker_ctx.get("worker_id", "---")
@@ -3322,7 +3394,7 @@ def smoke_test_um_ip(worker_ctx):
                 pass
         else:
             resultado["motivo"] = "EHLO rejeitado: " + resp[0][:120]
-        return resultado
+            return resultado
     except Exception as e:
         resultado["motivo"] = "excecao: " + repr(e)[:150]
         return resultado
@@ -3387,8 +3459,8 @@ def agregar_por_provedor(prov, res):
         atual = GLOBAL["por_provedor"].get(prov)
         if not isinstance(atual, dict):
             atual = {"provedor": prov}
-        for c in campos:
-            atual[c] = 0
+            for c in campos:
+                atual[c] = 0
         for c in campos:
             atual[c] = int(atual.get(c, 0)) + int(res.get(c, 0))
         if res.get("concluido"):
@@ -3518,7 +3590,7 @@ def enviar_para_provedor(task):
                         bs = min(lr or rcpt_limit, len(fila), MAX_RCPT_POR_CONEXAO)
                         if bs <= 0:
                             bs = min(1, len(fila))
-                        batch = [fila.popleft() for _ in range(bs)]
+                    batch = [fila.popleft() for _ in range(bs)]
                     if not batch:
                         break
                     res["tentados"] += len(batch)
@@ -3546,14 +3618,14 @@ def enviar_para_provedor(task):
                                         GLOBAL["smtp_erros"] += len(batch)
                                     fila.extendleft(reversed(batch))
                                     break
-                            except Exception as e:
-                                smtp_log_raw(worker_id, worker_ip, prov, "  MAIL FROM erro: " + str(e)[:140])
-                                fechar_canal(sock)
-                                res["erros"] += len(batch)
-                                with GLOBAL["stats_lock"]:
-                                    GLOBAL["smtp_erros"] += len(batch)
-                                fila.extendleft(reversed(batch))
-                                break
+                    except Exception as e:
+                        smtp_log_raw(worker_id, worker_ip, prov, "  MAIL FROM erro: " + str(e)[:140])
+                        fechar_canal(sock)
+                        res["erros"] += len(batch)
+                        with GLOBAL["stats_lock"]:
+                            GLOBAL["smtp_erros"] += len(batch)
+                        fila.extendleft(reversed(batch))
+                        break
                     aceitos = []
                     rcpt_erro_fatal = False
                     greylist_batch = []
@@ -3885,12 +3957,12 @@ def monitor_ips_continuo():
                     if novo_ip:
                         GLOBAL["spf_sujo"] = True
                         dizer("[MONITOR-IP] IP " + ip + " substituido por " + novo_ip)
-            if GLOBAL.get("spf_sujo") or (time.time() - GLOBAL.get("ultimo_refresh_spf", 0) > 900):
-                try:
-                    refresh_spf_bulk("monitor-ips")
-                    GLOBAL["workers"] = aracloud_mgr.obter_lista_workers()
-                except Exception as e:
-                    debug_log("monitor_ips refresh SPF: " + str(e))
+        if GLOBAL.get("spf_sujo") or (time.time() - GLOBAL.get("ultimo_refresh_spf", 0) > 900):
+            try:
+                refresh_spf_bulk("monitor-ips")
+                GLOBAL["workers"] = aracloud_mgr.obter_lista_workers()
+            except Exception as e:
+                debug_log("monitor_ips refresh SPF: " + str(e))
 
 def enviar_email_unico(dest, assunto, html, conta):
     worker_ctx = GLOBAL["workers"][0] if GLOBAL.get("workers") else None
@@ -4110,11 +4182,11 @@ def main():
                             if ip_info.get("tipo") == "primario":
                                 if _ssh_prim is not None:
                                     _vivos.append(ip_info)
-                                if _ip not in GLOBAL["aracloud_ips_ativos"]:
-                                    GLOBAL["aracloud_ips_ativos"].append(_ip)
-                                    GLOBAL["aracloud_clients_ssh"][_ip] = _ssh_prim
-                                    GLOBAL.setdefault("orcamento_por_ip", {}).setdefault(_ip, {})
-                                reconectados += 1
+                                    if _ip not in GLOBAL["aracloud_ips_ativos"]:
+                                        GLOBAL["aracloud_ips_ativos"].append(_ip)
+                                        GLOBAL["aracloud_clients_ssh"][_ip] = _ssh_prim
+                                        GLOBAL.setdefault("orcamento_por_ip", {}).setdefault(_ip, {})
+                                    reconectados += 1
                                 continue
                             if _ssh_prim is not None and ip_info.get("tbl"):
                                 _mgr._verificar_egresso(_ssh_prim, _ip)
@@ -4186,10 +4258,8 @@ def main():
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
         contas = carregar_contas()
-        
         # CORREÇÃO CRÍTICA: Gerar chaves DKIM dinamicamente para evitar uso de chaves desatualizadas do CSV
         contas = atualizar_chaves_dkim_dinamicamente(contas)
-        
         html_base = carregar_template()
         carregar_mail_from_variations()
         if GLOBAL.get("emergency_stop"):
@@ -4278,19 +4348,19 @@ def main():
                 ok1 = enviar_email_unico(FINAL_DESTINATARIO, CAMPAIGN["subject"], html_base, cf)
                 dizer("  Email da campanha: " + ("OK" if ok1 else "FALHOU"))
                 time.sleep(5)
-                ar, cr = gerar_relatorio(rt)
-                ok2 = enviar_email_unico(FINAL_DESTINATARIO, ar, cr, cf)
-                dizer("  Relatorio HTML: " + ("OK" if ok2 else "FALHOU"))
-                try:
-                    rp = os.path.join(DIR_AUDIT, "relatorio_final.html")
-                    with open(rp, "w", encoding="utf-8") as f:
-                        f.write(cr)
-                    api = HfApi(token=HF_TOKEN)
-                    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_7_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
-                    dizer("  Relatorio enviado para HuggingFace")
-                except Exception as e:
-                    dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
+            ar, cr = gerar_relatorio(rt)
+            ok2 = enviar_email_unico(FINAL_DESTINATARIO, ar, cr, cf)
+            dizer("  Relatorio HTML: " + ("OK" if ok2 else "FALHOU"))
+            try:
+                rp = os.path.join(DIR_AUDIT, "relatorio_final.html")
+                with open(rp, "w", encoding="utf-8") as f:
+                    f.write(cr)
+                api = HfApi(token=HF_TOKEN)
+                ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+                api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_7_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
+                dizer("  Relatorio enviado para HuggingFace")
+            except Exception as e:
+                dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
             else:
                 dizer("  Sem conta/template para enviar o relatorio final")
             try:
