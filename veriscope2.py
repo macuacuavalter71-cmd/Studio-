@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE V23.8 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
+VERISCOPE V23.9 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: Todos os IPs Aracloud ativos em simultâneo
-CORREÇÕES CRÍTICAS V23.8:
+CORREÇÕES CRÍTICAS V23.9:
 [1] Geração dinâmica de chaves DKIM (elimina dependência de CSV desatualizado)
 [2] SPF/DKIM sem aspas embebidas (deSEC espera strings puras divididas a 255 chars)
 [3] STARTTLS automático dentro do proxy vp2 na VM + Wrapper TLS para fallback direct-tcpip
@@ -13,6 +13,12 @@ CORREÇÕES CRÍTICAS V23.8:
 [8] Escrita atómica de checkpoints e ficheiros de emails (prevenção de corrupção)
 [9] Correção de Egresso e Limites de IPs (MAX_IPS_POR_CONTA aumentado para 21)
 [10] Diagnóstico robusto de falhas de egresso (curl stderr + ip rule logging)
+[11] CORREÇÃO CRÍTICA DNS: Removido skip de checkpoint na FASE 3 para garantir que 
+    as novas chaves DKIM geradas dinamicamente sejam SEMPRE publicadas no DNS.
+[12] CORREÇÃO CRÍTICA BLOQUEIO: FASE 3 e 4 removidas da lista de bloqueio da FASE 6.
+    Falhas de API do deSEC não podem impedir o proxy SMTP de tentar enviar emails.
+[13] CORREÇÃO DE PAYLOAD deSEC: Tratamento robusto de subdomínios (`base`) vazios 
+    para evitar erros 400 Bad Request na API ao criar registros MX e Wildcards.
 """
 import os
 import sys
@@ -141,7 +147,6 @@ DESEC_BACKOFF_BASE = 30
 DESEC_BACKOFF_MULTIPLIER = 2.0
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
 
-# [V23.8] LIMITES DE IPs CORRIGIDOS PARA SUPORTAR 20 IPs SECUNDÁRIOS + 1 PRIMÁRIO POR CONTA
 MAX_IPS_POR_CONTA = 21
 MAX_IPS_UNICOS_POR_DIA = 250
 IP_BUDGET_POR_PROVEDOR = 1000
@@ -364,9 +369,10 @@ CP_DESEC = os.path.join(BASE_LOCAL, "cp_desec.json")
 CP_OFFSETS = os.path.join(BASE_LOCAL, "cp_offsets.json")
 CP_RATE_LIMITS = os.path.join(BASE_LOCAL, "cp_rate_limits.json")
 
+# [V23.9] FASE 3 e 4 removidas da lista de bloqueio. Falhas de API DNS não podem impedir o envio SMTP.
 FASES_OBRIGATORIAS_ANTES_ENVIO = [
     "FASE0_IP", "FASE1_TOKENS", "FASE2A_CONTAS", "FASE2B_MX", "FASE2C_DOWNLOAD",
-    "FASE25_ARACLOUD", "FASE3_DNS", "FASE4_PROPAGACAO", "FASE55_SMOKE"
+    "FASE25_ARACLOUD", "FASE55_SMOKE"
 ]
 
 def gerar_chave_dkim():
@@ -1127,7 +1133,7 @@ def render_dashboard_text():
 
     print(CLEAR_SCREEN, end="", flush=True)
     print("╔" + "═" * 76 + "╗", flush=True)
-    print("║  🚀 VERISCOPE V23.8 | " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
+    print("║  🚀 VERISCOPE V23.9 | " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
     print("║  STATUS: " + str(GLOBAL.get("status", "UNKNOWN")).ljust(66) + " ║", flush=True)
     print("║  FASE: " + str(GLOBAL.get("fase_atual", "?"))[:40].ljust(66) + " ║", flush=True)
     print("╠" + "═" * 76 + "╣", flush=True)
@@ -2203,7 +2209,6 @@ class AracloudManager:
         except Exception:
             pass
         
-        # Detecao robusta de interface
         if not mac_novo:
             cmd_iface = "IFACE=$(ip -o link | grep -v 'lo' | grep -v '@' | awk -F': ' '{print $2}' | grep -v '^eth0$' | grep -v '^ens' | head -n1); "
         else:
@@ -2948,20 +2953,35 @@ def construir_rrsets_completos(contas_do_dominio, spf_records, ip_aracloud=None)
         pub = c.get("public_key_txt", "")
         if not pub:
             continue
-        rrsets.append({"subname": base, "type": "TXT", "ttl": DESEC_TTL, "records": spf_records})
+            
+        subname = base if base else ""
+        mx_target = f"{base}.{domain}." if base else f"{domain}."
+        
+        rrsets.append({"subname": subname, "type": "TXT", "ttl": DESEC_TTL, "records": spf_records})
+        
         dkim_records = montar_dkim_records(pub)
         if dkim_records:
-            rrsets.append({"subname": selector + "._domainkey." + base, "type": "TXT", "ttl": DESEC_TTL, "records": dkim_records})
-        rrsets.append({"subname": "_dmarc." + base, "type": "TXT", "ttl": DESEC_TTL, "records": [dmarc_record]})
-        rrsets.append({"subname": "*." + base, "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
-        rrsets.append({"subname": base, "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
-        rrsets.append({"subname": base, "type": "MX", "ttl": DESEC_TTL, "records": ["10 " + base + "." + domain + "."]})
+            dkim_subname = f"{selector}._domainkey.{base}" if base else f"{selector}._domainkey"
+            rrsets.append({"subname": dkim_subname, "type": "TXT", "ttl": DESEC_TTL, "records": dkim_records})
+            
+        dmarc_subname = f"_dmarc.{base}" if base else "_dmarc"
+        rrsets.append({"subname": dmarc_subname, "type": "TXT", "ttl": DESEC_TTL, "records": [dmarc_record]})
+        
+        rrsets.append({"subname": subname, "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
+        
+        if subname:
+            rrsets.append({"subname": "*." + subname, "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
+        else:
+            rrsets.append({"subname": "*", "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
+            
+        rrsets.append({"subname": subname, "type": "MX", "ttl": DESEC_TTL, "records": [f"10 {mx_target}"]})
+        
     return rrsets
 
 def atualizar_dominio_completo(domain, contas_dom, spf_records, ip_aracloud=None):
     tok = token_para_dominio(domain)
     if not tok:
-        dizer("  AVISO: Token nao encontrado para " + domain)
+        dizer("  AVISO: Token nao encontrado para " + domain + " - a saltar DNS para este dominio")
         return domain, 0, 0
     rrsets = construir_rrsets_completos(contas_dom, spf_records, ip_aracloud)
     total_rrsets = len(rrsets)
@@ -2985,10 +3005,10 @@ def atualizar_dominio_completo(domain, contas_dom, spf_records, ip_aracloud=None
     return domain, ok_count, total_rrsets
 
 def fase3_dns_completo(contas):
-    definir_fase("FASE 3 - DNS completo BULK (SPF+DKIM+DMARC+A+WX+MX) - 1ª vez")
-    if fase_ja_completa("FASE3_DNS"):
-        dizer("  Fase 3 ja concluida no checkpoint - a saltar")
-        return True
+    definir_fase("FASE 3 - DNS completo BULK (SPF+DKIM+DMARC+A+WX+MX)")
+    # NÃO SALTAR: Como as chaves DKIM são geradas dinamicamente a cada execução, 
+    # o DNS precisa ser atualizado sempre para evitar erro de DKIM desatualizado.
+    
     domain_ip_map = {}
     for w in GLOBAL.get("workers", []):
         if w.get("domain") and w.get("ip"):
@@ -3023,8 +3043,9 @@ def fase3_dns_completo(contas):
     GLOBAL["spf_sujo"] = False
     CHECKPOINT.salvar_desec(sorted(por_dom.keys()), hashlib.md5("".join(spf_records).encode()).hexdigest())
     dizer("  DNS: " + str(ok_bases) + "/" + str(total_bases) + " bases | dominios falhados: " + str(falhados))
-    marcar_fase("FASE3_DNS", ok_bases > 0, str(ok_bases) + "/" + str(total_bases) + " bases")
-    return ok_bases > 0
+    sucesso = ok_bases > 0 or total_bases == 0
+    marcar_fase("FASE3_DNS", sucesso, str(ok_bases) + "/" + str(total_bases) + " bases")
+    return sucesso
 
 def refresh_spf_bulk(motivo=""):
     ips_spf = obter_ips_para_spf()
@@ -3059,9 +3080,7 @@ def refresh_spf_bulk(motivo=""):
 
 def fase4_esperar_propagacao():
     definir_fase("FASE 4 - Propagacao DNS (" + str(DNS_PROPAGACAO_SEGUNDOS) + "s)")
-    if fase_ja_completa("FASE4_PROPAGACAO"):
-        dizer("  Fase 4 ja concluida no checkpoint - a saltar")
-        return
+    # NÃO SALTAR: O DNS foi atualizado com novas chaves, é preciso aguardar a propagação.
     restante = DNS_PROPAGACAO_SEGUNDOS
     while restante > 0:
         if GLOBAL.get("emergency_stop"):
@@ -4041,7 +4060,7 @@ def enviar_email_unico(dest, assunto, html, conta):
         fechar_canal(sock)
 
 def gerar_relatorio(rt):
-    assunto = "VERISCOPE V23.8 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
+    assunto = "VERISCOPE V23.9 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
     linhas_fases = ""
     try:
         with GLOBAL["stats_lock"]:
@@ -4067,7 +4086,7 @@ body{font-family:Arial;margin:20px;color:#222}h1{color:#2c5f2d}h2{color:#3a7d44}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px;font-size:13px}
 th{background:#3a7d44;color:#fff;text-align:left}.ok{color:#2c5f2d;font-weight:bold}ul{line-height:1.7}
 </style></head><body>
-<h1>VERISCOPE V23.8 - SPF sem aspas + STARTTLS no proxy + Mail From Variations</h1>
+<h1>VERISCOPE V23.9 - SPF sem aspas + STARTTLS no proxy + Mail From Variations</h1>
 <h2>Resumo</h2><ul>
 <li>IPs Aracloud activos: <b>""" + str(len(GLOBAL.get('aracloud_ips_ativos', []))) + """</b></li>
 <li>IPs únicos usados hoje: <b>""" + str(len(GLOBAL.get('aracloud_ips_usados_hoje', set()))) + """</b></li>
@@ -4247,10 +4266,10 @@ def main():
     threading.Thread(target=watchdog_handshake, daemon=True).start()
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
-    dizer("VERISCOPE V23.8 HEADLESS [" + execution_id + "]")
+    dizer("VERISCOPE V23.9 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: Todos os IPs Aracloud ativos em paralelo | budget 2000/IP")
     dizer("PROXY VM: " + VP_VERSION + " (os.read + STARTTLS automatico)")
-    dizer("[V23.8] SPF/DKIM sem aspas | Upload smtp_raw a cada 5 min | Mail From Variations do HF")
+    dizer("[V23.9] SPF/DKIM sem aspas | Upload smtp_raw a cada 5 min | Mail From Variations do HF")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
@@ -4269,6 +4288,7 @@ def main():
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
         contas = carregar_contas()
+        # CORREÇÃO CRÍTICA: Gerar chaves DKIM dinamicamente para evitar uso de chaves desatualizadas do CSV
         contas = atualizar_chaves_dkim_dinamicamente(contas)
         html_base = carregar_template()
         carregar_mail_from_variations()
@@ -4367,7 +4387,7 @@ def main():
                         f.write(cr)
                     api = HfApi(token=HF_TOKEN)
                     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_8_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
+                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_9_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
                     dizer("  Relatorio enviado para HuggingFace")
                 except Exception as e:
                     dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
