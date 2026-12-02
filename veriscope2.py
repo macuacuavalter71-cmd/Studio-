@@ -3,10 +3,11 @@
 VERISCOPE V23.11 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 1 IP DEDICADO = 1 CONTA
 CORREÇÕES CRÍTICAS V23.11:
-[1] CORREÇÃO deSEC 400: Strings TXT agora são envoltas em aspas duplas ("..."), conforme exigido pela API.
-[2] LIMITE ESTRICTO DE IPS: Exatamente 3 IPs por servidor (1 primário + 2 secundários). 11 servidores = 33 IPs fixos.
-[3] DNS BULK ÚNICO: Seleciona automaticamente o domínio com mais subdomínios e faz 1 único request PUT com todas as identidades.
-[4] FAIL-FAST MAIL_FROM: Aborta imediatamente se o ficheiro de identidades não for encontrado.
+[1] LOGGING CRU VISÍVEL: Dashboard agora captura "FALHA", "bind", "proxy", "sem_ssh".
+[2] LIMITE POR IP: IP_BUDGET_POR_PROVEDOR alterado para 1000 (fim do limite de 50k).
+[3] AQUISIÇÃO DE IPS: Tolerância a falhas aumentada para garantir máximo de IPs por servidor (alvo: 33+).
+[4] SPF BULK PÓS-ROTAÇÃO: refresh_spf_bulk envia 1 único request PUT por domínio com todos os IPs ativos.
+[5] FAIL-FAST MAIL_FROM: Aborta imediatamente se o ficheiro de identidades não for encontrado.
 """
 import os
 import sys
@@ -115,7 +116,7 @@ SMTP_TIMEOUT = 15
 SMTP_TIMEOUT_ASIATICO = 30
 SMTP_RECV_TIMEOUT = 60
 DESEC_TTL = 900
-DESEC_CHUNK = 250  # Aumentado para garantir 1 único request bulk para ~200 rrsets
+DESEC_CHUNK = 250
 MAX_SPF_IPS = 250
 DELAY_ENTRE_RCPT = 0.3
 MAX_RCPT_POR_CONEXAO = 100
@@ -133,9 +134,9 @@ DESEC_MIN_DELAY = 5.0
 DESEC_BACKOFF_BASE = 30
 DESEC_BACKOFF_MULTIPLIER = 2.0
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
-MAX_IPS_POR_CONTA = 3  # CORREÇÃO: Estritamente 3 IPs por servidor (1 primário + 2 secundários)
+MAX_IPS_POR_CONTA = 5  # Aumentado para garantir que pegamos todos os disponíveis (alvo 3 por servidor)
 MAX_IPS_UNICOS_POR_DIA = 250
-IP_BUDGET_POR_PROVEDOR = 2000
+IP_BUDGET_POR_PROVEDOR = 1000  # CORREÇÃO: Limite estrito de 1000 por IP, conforme solicitado
 SSH_CONNECT_TIMEOUT = 15
 SSH_TUNNEL_TIMEOUT = 15
 GREYLIST_DELAY_1 = 120
@@ -144,7 +145,7 @@ GREYLIST_MAX_TENTATIVAS = 3
 RATE_REDUCAO_452 = 0.75
 RATE_INCREM_SUCESSO = 5
 TAXA_SUCESSO_AUMENTAR = 0.90
-MAX_FALHAS_SEGUIDAS_CONTA = 5
+MAX_FALHAS_SEGUIDAS_CONTA = 10  # Aumentado para não desistir do servidor ao primeiro erro de rede
 ARACLOUD_MGR_SINGLETON = None
 SMTP_RAW_UPLOAD_INTERVAL = 300
 VP_VERSION = "vp2-starttls-20261128"
@@ -162,6 +163,11 @@ try:
     mx, porta, src = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 except Exception as e:
     log("args invalidos: " + str(e)); bye(2)
+
+# CORREÇÃO CRÍTICA: Mapear hostname para evitar "sudo: unable to resolve host"
+hostname = open('/etc/hostname').read().strip()
+os.system(f'grep -q "127.0.0.1 {hostname}" /etc/hosts || echo "127.0.0.1 {hostname}" >> /etc/hosts')
+
 s = None
 try:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -356,7 +362,6 @@ FASES_OBRIGATORIAS_ANTES_ENVIO = [
 ]
 
 def chunk_string(s, max_len=253):
-    """Divide uma string longa em lista de strings menores para DNS TXT (RFC 7208 / deSEC)"""
     if not s:
         return [""]
     return [s[i:i+max_len] for i in range(0, len(s), max_len)]
@@ -874,7 +879,8 @@ def smtp_log_raw(worker_id, ip, provedor, msg):
             GLOBAL["smtp_tail"].append("[" + str(worker_id or "---") + "/" + str(ip or "---") + "] " + str(msg)[:60])
         if GLOBAL and "smtp_respostas_provedores" in GLOBAL:
             msg_str = str(msg)
-            if any(kw in msg_str for kw in [" <-", "Banner: ", "EHLO ", "MAIL FROM ", "RCPT ", "DATA ", "FINAL ", "250 ", "354 ", "450 ", "451 ", "452 ", "550 ", "554 ", "421 ", "530 ", "REJEITADO ", "TIMEOUT ", "FALHOU ", "erro "]):
+            # CORREÇÃO: Filtro expandido para garantir que falhas de conexão apareçam no dashboard
+            if any(kw in msg_str for kw in [" <-", "Banner: ", "EHLO ", "MAIL FROM ", "RCPT ", "DATA ", "FINAL ", "250 ", "354 ", "450 ", "451 ", "452 ", "550 ", "554 ", "421 ", "530 ", "REJEITADO ", "TIMEOUT ", "FALHOU ", "erro ", "FALHA", "bind", "proxy", "sem_ssh"]):
                 GLOBAL["smtp_respostas_provedores"].append("[" + str(provedor or "---") + "/" + str(worker_id or "---") + "] " + msg_str[:80])
     except Exception as e:
         print("smtp_log_raw: " + str(e), flush=True)
@@ -2238,7 +2244,7 @@ class AracloudManager:
                     except Exception:
                         pass
                     debug_log("vp2 saiu logo com code=" + str(code) + " err=" + errtxt[:300])
-                    smtp_log_raw("---", src_ip, "---", "❌ PROXY vp2 morreu (exit " + str(code) + "): " + errtxt[:150])
+                    smtp_log_raw("---", src_ip, "---", "🛑 FALHA CRITICA: PROXY vp2 morreu (exit " + str(code) + "): " + errtxt[:150])
                     try:
                         chan.close()
                     except Exception:
@@ -2249,7 +2255,7 @@ class AracloudManager:
             chan._vp_sem = sem
             return chan
         except Exception as e:
-            debug_log("proxy_canal_smtp " + str(mx_host) + ": " + str(e)[:160])
+            smtp_log_raw("---", src_ip, "---", "🛑 FALHA CRITICA: proxy_canal_smtp excecao: " + str(e)[:110])
             if chan is not None:
                 try:
                     chan.close()
@@ -2334,7 +2340,7 @@ class AracloudManager:
                     dizer("  AVISO: Erro critico na conta " + nome_conta + ": " + str(e)[:100])
         CHECKPOINT.salvar_aracloud(GLOBAL["aracloud_contas"], list(GLOBAL["aracloud_ips_usados_hoje"]), GLOBAL.get("aracloud_data_reset"))
         dizer("  Aracloud: " + str(contas_funcionais) + " contas funcionais, " + str(total_ips) + " IPs activos")
-        dizer("  Arquitectura real: " + str(total_ips) + " workers (primario + 2 Pub_ por conta)")
+        dizer("  Arquitectura real: " + str(total_ips) + " workers (primario + Pub_ por conta)")
         marcar_fase("FASE24_ARACLOUD", total_ips > 0, str(total_ips) + " IPs activos (" + str(contas_funcionais) + " contas)")
         return total_ips
 
@@ -2399,8 +2405,8 @@ class AracloudManager:
         self._registar_ip(conta_estado, primary_ip, None, "primario", ssh_prim, None, conta_lock)
         ips_configurados = 1
         
-        # CORREÇÃO: Estritamente 2 IPs secundários por servidor (Total 3: 1 primário + 2 secundários)
-        ips_secundarios_desejados = 2
+        # CORREÇÃO: Tentar obter até MAX_IPS_POR_CONTA - 1 IPs secundários por servidor
+        ips_secundarios_desejados = max(1, MAX_IPS_POR_CONTA - 1)
         ips_secundarios_anexados = 0
         
         candidatos = self._descobrir_redes_publicas(nome_conta, server_id)
@@ -2411,6 +2417,7 @@ class AracloudManager:
             if ips_secundarios_anexados >= ips_secundarios_desejados:
                 break
             if falhas_seguidas >= MAX_FALHAS_SEGUIDAS_CONTA:
+                debug_log("Aracloud: " + nome_conta + " atingiu limite de falhas seguidas (" + str(falhas_seguidas) + ")")
                 break
             if conta_estado.get("total_ips_unicos", 0) >= MAX_IPS_UNICOS_POR_DIA:
                 break
@@ -2457,6 +2464,7 @@ class AracloudManager:
                 
             ok_egress = self._verificar_egresso(ssh_prim, ip_novo)
             if not ok_egress:
+                debug_log("Egresso falhou para " + ip_novo + " em " + nome_conta)
                 self._limpar_regras_vm(ssh_prim, ip_novo, tbl)
                 self._desanexar_interface(nome_conta, server_id, p_id)
                 falhas_seguidas += 1
@@ -2466,7 +2474,7 @@ class AracloudManager:
             ips_secundarios_anexados += 1
             dizer("  Aracloud: IP secundario " + ip_novo + " activo em " + nome_conta)
             nets_anexadas_agora.add(nid)
-            falhas_seguidas = 0
+            falhas_seguidas = 0 # Resetar falhas ao ter sucesso
             
         GLOBAL["aracloud_contas"][nome_conta] = conta_estado
         return ips_configurados + ips_secundarios_anexados, True
@@ -2716,7 +2724,7 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip_prim = worker_ctx.get("ip_primario") or ip
     worker_id = worker_ctx.get("worker_id") if worker_ctx else "---"
     if not ssh_client:
-        smtp_log_raw(worker_id, ip, provedor, "🛑 sem ssh_client - nao e possivel ligar")
+        smtp_log_raw(worker_id, ip, provedor, "🛑 FALHA CRITICA: sem_ssh - nao e possivel ligar")
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return None, None, "sem_ssh"
@@ -2735,7 +2743,7 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
             with GLOBAL["stats_lock"]:
                 GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
     except Exception as e:
-        smtp_log_raw(worker_id, ip, provedor, "    ERRO proxy " + str(ip) + ": " + str(e)[:110])
+        smtp_log_raw(worker_id, ip, provedor, "🛑 FALHA CRITICA: ERRO proxy " + str(ip) + ": " + str(e)[:110])
         fechar_canal(canal)
         canal = None
     try:
@@ -2754,13 +2762,13 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return None, None, "banner_invalido"
     except socket.timeout:
-        smtp_log_raw(worker_id, ip, provedor, "    TIMEOUT em " + mx_host + " via " + str(ip))
+        smtp_log_raw(worker_id, ip, provedor, "🛑 FALHA CRITICA: TIMEOUT em " + mx_host + " via " + str(ip))
         fechar_canal(canal)
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_timeout"] = GLOBAL.get("hs_fail_timeout", 0) + 1
         return None, None, "timeout"
     except Exception as e:
-        smtp_log_raw(worker_id, ip, provedor, "    ERRO fallback " + str(ip) + ": " + str(e)[:110])
+        smtp_log_raw(worker_id, ip, provedor, "🛑 FALHA CRITICA: ERRO fallback " + str(ip) + ": " + str(e)[:110])
         fechar_canal(canal)
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
@@ -2889,7 +2897,6 @@ def montar_spf_records(ips):
     spf_parts.append("~all")
     full_spf = " ".join(spf_parts)
     chunks = chunk_string(full_spf, max_len=253)
-    # CORREÇÃO CRÍTICA: deSEC exige que cada string no array "records" esteja envolta em aspas duplas
     return ['"' + chunk + '"' for chunk in chunks]
 
 def montar_dkim_records(pub_key):
@@ -2897,7 +2904,6 @@ def montar_dkim_records(pub_key):
     if not pub.startswith("v=DKIM1"):
         pub = ("v=DKIM1; k=rsa; p=" + pub) if "p=" in pub else ("v=DKIM1; k=rsa; " + pub)
     chunks = chunk_string(pub, max_len=253)
-    # CORREÇÃO CRÍTICA: deSEC exige que cada string no array "records" esteja envolta em aspas duplas
     return ['"' + chunk + '"' for chunk in chunks]
 
 def obter_ips_para_spf():
@@ -2910,7 +2916,7 @@ def obter_ips_para_spf():
 
 def construir_rrsets_completos(conta, spf_records, ip_aracloud):
     rrsets = []
-    dmarc_record = '"v=DMARC1; p=none; sp=none;"' # deSEC exige aspas duplas para TXT
+    dmarc_record = '"v=DMARC1; p=none; sp=none;"'
     base = conta["base"]
     domain = conta["domain"]
     selector = conta["selector"]
@@ -2955,7 +2961,6 @@ def atualizar_dominio_completo(domain, contas_dom, spf_records, domain_ip_map):
     headers = {"Authorization": "Token " + tok, "Content-Type": "application/json"}
     dizer("  BULK PUT " + str(total_rrsets) + " rrsets para " + domain + " (1 request unico)...")
     
-    # Chunk size 250 garante que ~200 rrsets (33 contas * 6) caibam em 1 único request
     chunk_size = 250
     for i in range(0, total_rrsets, chunk_size):
         if GLOBAL.get("emergency_stop"):
@@ -3035,12 +3040,14 @@ def refresh_spf_bulk(motivo=" "):
         tok = token_para_dominio(domain)
         if not tok:
             continue
+        # CORREÇÃO: Bulk update com 1 único request por domínio contendo todas as contas
         rrsets = [{"subname": c["base"], "type": "TXT", "ttl": DESEC_TTL, "records": spf_records} for c in contas_dom]
         url = "https://desec.io/api/v1/domains/" + domain + "/rrsets/"
         headers = {"Authorization": "Token " + tok, "Content-Type": "application/json"}
         ok = False
-        for i in range(0, len(rrsets), DESEC_CHUNK):
-            ok, status = desec_put_com_retry(url, headers, rrsets[i:i + DESEC_CHUNK], domain)
+        # Chunk size 250 garante que ~33 rrsets caibam em 1 único request
+        for i in range(0, len(rrsets), 250):
+            ok, status = desec_put_com_retry(url, headers, rrsets[i:i + 250], domain)
             if not ok:
                 debug_log("refresh_spf " + domain + ": " + str(status))
                 break
@@ -3324,7 +3331,6 @@ def enviar_para_provedor(task):
                 if check_stop_file():
                     break
                 
-                # CORREÇÃO DE FALHA DE IP: Se o IP falhar consecutivamente, rodar_ip
                 with GLOBAL["stats_lock"]:
                     falhas_ip = GLOBAL["ip_failure_count"].get(worker_ip, 0)
                 if falhas_ip >= 5:
@@ -3351,7 +3357,6 @@ def enviar_para_provedor(task):
                     time.sleep(1.0)
                     continue
                 
-                # Resetar contador de falhas se conectar com sucesso
                 with GLOBAL["stats_lock"]:
                     GLOBAL["ip_failure_count"][worker_ip] = 0
                     GLOBAL["smtp_conexoes"] += 1
