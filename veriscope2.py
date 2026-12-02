@@ -3,11 +3,16 @@
 VERISCOPE V23.11 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 1 IP DEDICADO = 1 CONTA
 CORREÇÕES CRÍTICAS V23.11:
-[1] LOGGING CRU VISÍVEL: Dashboard agora captura "FALHA", "bind", "proxy", "sem_ssh".
-[2] LIMITE POR IP: IP_BUDGET_POR_PROVEDOR alterado para 1000 (fim do limite de 50k).
-[3] AQUISIÇÃO DE IPS: Tolerância a falhas aumentada para garantir máximo de IPs por servidor (alvo: 33+).
-[4] SPF BULK PÓS-ROTAÇÃO: refresh_spf_bulk envia 1 único request PUT por domínio com todos os IPs ativos.
-[5] FAIL-FAST MAIL_FROM: Aborta imediatamente se o ficheiro de identidades não for encontrado.
+[1] REUTILIZAÇÃO DE IPs: Primeiro configura PBR para IPs secundários JÁ EXISTENTES no servidor.
+[2] Só anexa novas redes Pub_ se ainda faltarem IPs secundários.
+[3] _descobrir_redes_publicas filtra redes já anexadas ao servidor.
+[4] LOGGING CRU VISÍVEL: Dashboard captura "FALHA", "bind", "proxy", "sem_ssh".
+[5] IP_BUDGET_POR_PROVEDOR = 1000 (limite por IP).
+[6] SPF BULK PÓS-ROTAÇÃO: refresh_spf_bulk envia 1 único request PUT por domínio.
+[7] DNS com aspas duplas (deSEC exige).
+[8] FAIL-FAST MAIL_FROM: Aborta se ficheiro não encontrado.
+[9] FASE 0 e FASE 5.5 REMOVIDAS.
+[10] MAPEAMENTO 1 IP = 1 CONTA: Carrega exatamente o número de contas igual ao número de IPs.
 """
 import os
 import sys
@@ -134,9 +139,9 @@ DESEC_MIN_DELAY = 5.0
 DESEC_BACKOFF_BASE = 30
 DESEC_BACKOFF_MULTIPLIER = 2.0
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
-MAX_IPS_POR_CONTA = 5  # Aumentado para garantir que pegamos todos os disponíveis (alvo 3 por servidor)
+MAX_IPS_POR_CONTA = 4
 MAX_IPS_UNICOS_POR_DIA = 250
-IP_BUDGET_POR_PROVEDOR = 1000  # CORREÇÃO: Limite estrito de 1000 por IP, conforme solicitado
+IP_BUDGET_POR_PROVEDOR = 1000
 SSH_CONNECT_TIMEOUT = 15
 SSH_TUNNEL_TIMEOUT = 15
 GREYLIST_DELAY_1 = 120
@@ -145,7 +150,7 @@ GREYLIST_MAX_TENTATIVAS = 3
 RATE_REDUCAO_452 = 0.75
 RATE_INCREM_SUCESSO = 5
 TAXA_SUCESSO_AUMENTAR = 0.90
-MAX_FALHAS_SEGUIDAS_CONTA = 10  # Aumentado para não desistir do servidor ao primeiro erro de rede
+MAX_FALHAS_SEGUIDAS_CONTA = 10
 ARACLOUD_MGR_SINGLETON = None
 SMTP_RAW_UPLOAD_INTERVAL = 300
 VP_VERSION = "vp2-starttls-20261128"
@@ -164,7 +169,6 @@ try:
 except Exception as e:
     log("args invalidos: " + str(e)); bye(2)
 
-# CORREÇÃO CRÍTICA: Mapear hostname para evitar "sudo: unable to resolve host"
 hostname = open('/etc/hostname').read().strip()
 os.system(f'grep -q "127.0.0.1 {hostname}" /etc/hosts || echo "127.0.0.1 {hostname}" >> /etc/hosts')
 
@@ -879,7 +883,6 @@ def smtp_log_raw(worker_id, ip, provedor, msg):
             GLOBAL["smtp_tail"].append("[" + str(worker_id or "---") + "/" + str(ip or "---") + "] " + str(msg)[:60])
         if GLOBAL and "smtp_respostas_provedores" in GLOBAL:
             msg_str = str(msg)
-            # CORREÇÃO: Filtro expandido para garantir que falhas de conexão apareçam no dashboard
             if any(kw in msg_str for kw in [" <-", "Banner: ", "EHLO ", "MAIL FROM ", "RCPT ", "DATA ", "FINAL ", "250 ", "354 ", "450 ", "451 ", "452 ", "550 ", "554 ", "421 ", "530 ", "REJEITADO ", "TIMEOUT ", "FALHOU ", "erro ", "FALHA", "bind", "proxy", "sem_ssh"]):
                 GLOBAL["smtp_respostas_provedores"].append("[" + str(provedor or "---") + "/" + str(worker_id or "---") + "] " + msg_str[:80])
     except Exception as e:
@@ -1060,6 +1063,43 @@ def mutar_html_abracadabra(html_base, conta, recipient_email):
     except Exception as e:
         debug_log("mutar_html_abracadabra: " + str(e))
         return html_base
+
+def aplicar_mutacao_abracadabra(html_base, conta, target_emails, subject=None):
+    if subject is None:
+        subject = CAMPAIGN["subject"]
+    if isinstance(target_emails, list):
+        recipient = target_emails[0] if target_emails else "unknown@unknown.com"
+    else:
+        recipient = str(target_emails)
+    h = mutar_html_abracadabra(html_base, conta, recipient)
+    conta_id = conta.get("identity_id", "unknown")
+    selector = conta.get("selector", "default")
+    domain = conta.get("domain", "unknown.com")
+    base = conta.get("base", "")
+    sender = conta.get("sender_email", "noreply@" + domain)
+    display_name = obter_display_name(conta, GLOBAL.get("mail_from_idx_counter", 0))
+    msg = EmailMessage()
+    msg["From"] = f"{display_name} <{sender}>"
+    msg["To"] = recipient
+    msg["Subject"] = subject
+    msg["Date"] = format_datetime(datetime.now(timezone.utc))
+    msg["Message-ID"] = make_msgid(domain=domain)
+    msg["MIME-Version"] = "1.0"
+    msg["Content-Type"] = "text/html; charset=utf-8"
+    msg.set_content(h, subtype="html")
+    try:
+        dkim_private = conta.get("private_key_pem")
+        if dkim_private:
+            sig = dkim.sign(
+                msg.as_bytes(),
+                selector.encode(),
+                domain.encode(),
+                dkim_private.encode()
+            )
+            msg["DKIM-Signature"] = sig.decode().replace("\r\n\t", "").replace("\r\n", " ")
+    except Exception as e:
+        debug_log("DKIM sign: " + str(e))
+    return msg.as_bytes()
 
 def carregar_mail_from_variations():
     dizer("A carregar variacoes de Mail From (Display Name)...")
@@ -2015,6 +2055,7 @@ class AracloudManager:
         return []
 
     def _descobrir_redes_publicas(self, nome_conta, server_id):
+        """CORREÇÃO CRÍTICA: Retorna apenas redes Pub_ que AINDA NÃO estão anexadas ao servidor"""
         if nome_conta in self.pub_nets_cache:
             return self.pub_nets_cache[nome_conta]
         token = self.tokens.get(nome_conta)
@@ -2022,14 +2063,12 @@ class AracloudManager:
         cands = []
         if token and network_url:
             try:
-                anexadas = {p.get("network_id") for p in self._obter_ports_servidor(nome_conta, server_id) if p.get("network_id")}
+                ports = self._obter_ports_servidor(nome_conta, server_id)
+                redes_anexadas = {p.get("network_id") for p in ports if p.get("network_id")}
+                prim = ports[0].get("network_id") if ports else None
+                
                 r = requests.get(network_url + "/v2.0/networks", headers={"X-Auth-Token": token}, timeout=30, verify=False)
                 if r.status_code == 200:
-                    prim = None
-                    for p in self._obter_ports_servidor(nome_conta, server_id):
-                        if p.get("network_id"):
-                            prim = p.get("network_id")
-                            break
                     for n in r.json().get("networks", []):
                         nid = n.get("id")
                         nome_rede = n.get("name") or ""
@@ -2038,8 +2077,10 @@ class AracloudManager:
                         pub = nome_rede.startswith("Pub_") or n.get("router:external") is True or n.get("shared") is True
                         if not pub:
                             continue
-                        cands.append({"id": nid, "name": nome_rede, "anexada": nid in anexadas})
-                    cands.sort(key=lambda c: (0 if c["id"] == prim else (1 if not c["anexada"] else 2)))
+                        if nid in redes_anexadas:
+                            continue
+                        cands.append({"id": nid, "name": nome_rede, "anexada": False})
+                    cands.sort(key=lambda c: (0 if c["id"] == prim else 1))
             except Exception as e:
                 debug_log("aracloud redes_publicas " + nome_conta + ": " + str(e)[:160])
         self.pub_nets_cache[nome_conta] = cands
@@ -2345,6 +2386,7 @@ class AracloudManager:
         return total_ips
 
     def _inicializar_conta(self, nome_conta, dados):
+        """CORREÇÃO CRÍTICA: Reutiliza IPs secundários existentes antes de criar novos"""
         if GLOBAL.get("emergency_stop"):
             return 0, False
         cred = dados["cred"]
@@ -2360,8 +2402,10 @@ class AracloudManager:
         if not server_id:
             dizer("  AVISO: servidor nao encontrado em " + nome_conta)
             return 0, False
+        
         ports = self._obter_ports_servidor(nome_conta, server_id)
         port_id = ports[0].get("id") if ports else None
+        
         conta_estado = GLOBAL["aracloud_contas"].get(nome_conta, {}) or {}
         conta_estado["server_id"] = server_id
         conta_estado["port_id"] = port_id
@@ -2372,8 +2416,15 @@ class AracloudManager:
             conta_estado["data"] = hoje
             conta_estado["tbl_counter"] = 0
             conta_estado["ips_ativos"] = []
-            
+        
         ips_base = self._ips_publicos_servidor(nome_conta, server_id)
+        if not ips_base:
+            dizer("  AVISO: " + nome_conta + " sem IPs publicos - saltado")
+            GLOBAL["aracloud_contas"][nome_conta] = conta_estado
+            return 0, False
+        
+        dizer("  " + nome_conta + ": " + str(len(ips_base)) + " IPs publicos encontrados")
+        
         primary_ip = None
         ssh_prim = None
         for ipb in ips_base:
@@ -2382,102 +2433,149 @@ class AracloudManager:
                 primary_ip = ipb
                 ssh_prim = cli
                 break
+        
         if not primary_ip:
-            dizer("  AVISO: " + nome_conta + " sem IP publico acessivel por SSH - saltado")
+            dizer("  AVISO: " + nome_conta + " sem IP acessivel por SSH - saltado")
             GLOBAL["aracloud_contas"][nome_conta] = conta_estado
             return 0, False
-            
+        
         if self._garantir_proxy_vm(ssh_prim, forcar=True):
             dizer("  ✅ Proxy " + VP_VERSION + " instalado em " + nome_conta + " (" + primary_ip + ")")
         else:
             dizer("  ⚠️ FALHA ao instalar proxy em " + nome_conta + " - envios vao cair no fallback")
-            
+        
         conta_lock = threading.Lock()
         def get_next_tbl():
             with conta_lock:
                 tbl = 100 + int(conta_estado.get("tbl_counter", 0))
                 conta_estado["tbl_counter"] = int(conta_estado.get("tbl_counter", 0)) + 1
                 return tbl
-                
+        
         def register_ip_safe(ip, item_id, tipo, tbl):
             self._registar_ip(conta_estado, ip, item_id, tipo, ssh_prim, tbl, conta_lock)
-            
+        
         self._registar_ip(conta_estado, primary_ip, None, "primario", ssh_prim, None, conta_lock)
         ips_configurados = 1
         
-        # CORREÇÃO: Tentar obter até MAX_IPS_POR_CONTA - 1 IPs secundários por servidor
-        ips_secundarios_desejados = max(1, MAX_IPS_POR_CONTA - 1)
-        ips_secundarios_anexados = 0
+        # CORREÇÃO CRÍTICA: Configurar PBR para IPs secundários JÁ EXISTENTES no servidor
+        ips_secundarios_existentes = [ip for ip in ips_base if ip != primary_ip]
+        ips_secundarios_configurados = 0
         
-        candidatos = self._descobrir_redes_publicas(nome_conta, server_id)
-        nets_anexadas_agora = set()
-        falhas_seguidas = 0
-        
-        for cand in candidatos:
-            if ips_secundarios_anexados >= ips_secundarios_desejados:
+        for ip_existente in ips_secundarios_existentes:
+            if ips_configurados + ips_secundarios_configurados >= MAX_IPS_POR_CONTA:
                 break
-            if falhas_seguidas >= MAX_FALHAS_SEGUIDAS_CONTA:
-                debug_log("Aracloud: " + nome_conta + " atingiu limite de falhas seguidas (" + str(falhas_seguidas) + ")")
-                break
-            if conta_estado.get("total_ips_unicos", 0) >= MAX_IPS_UNICOS_POR_DIA:
-                break
-            if GLOBAL.get("emergency_stop"):
-                break
-                
-            nid = cand["id"]
-            if nid in nets_anexadas_agora: continue
             
-            port_novo = self._anexar_interface(nome_conta, server_id, nid)
-            if not port_novo:
-                falhas_seguidas += 1
-                continue
-                
-            ip_novo = self._esperar_port_com_ip(nome_conta, port_novo, timeout_seg=60)
-            if not ip_novo or not ip_publico_valido(ip_novo):
-                self._desanexar_interface(nome_conta, server_id, port_novo)
-                falhas_seguidas += 1
-                continue
-                
             port_info = None
-            try:
-                r = requests.get(self.network_urls[nome_conta] + "/v2.0/ports/" + str(port_novo),
-                                 headers={"X-Auth-Token": self.tokens[nome_conta]}, timeout=30, verify=False)
-                if r.status_code == 200: port_info = r.json().get("port", {})
-            except Exception: pass
+            for p in ports:
+                fixed_ips = [fx.get("ip_address") for fx in p.get("fixed_ips", []) if fx.get("ip_address")]
+                if ip_existente in fixed_ips:
+                    port_info = p
+                    break
             
             if not port_info:
-                self._desanexar_interface(nome_conta, server_id, port_novo)
-                falhas_seguidas += 1
                 continue
-                
+            
             tbl = get_next_tbl()
             mac = port_info.get("mac_address", "")
             net_id = port_info.get("network_id")
             p_id = port_info.get("id")
             cidr, gw = self._obter_subnet(nome_conta, net_id)
             
-            ok_config = self._configurar_iface_vm(ssh_prim, ip_novo, mac, cidr, gw, tbl)
+            ok_config = self._configurar_iface_vm(ssh_prim, ip_existente, mac, cidr, gw, tbl)
             if not ok_config:
-                self._desanexar_interface(nome_conta, server_id, p_id)
-                falhas_seguidas += 1
+                debug_log("Falha ao configurar PBR para IP existente " + ip_existente)
                 continue
-                
-            ok_egress = self._verificar_egresso(ssh_prim, ip_novo)
-            if not ok_egress:
-                debug_log("Egresso falhou para " + ip_novo + " em " + nome_conta)
-                self._limpar_regras_vm(ssh_prim, ip_novo, tbl)
-                self._desanexar_interface(nome_conta, server_id, p_id)
-                falhas_seguidas += 1
-                continue
-                
-            register_ip_safe(ip_novo, p_id, "iface", tbl)
-            ips_secundarios_anexados += 1
-            dizer("  Aracloud: IP secundario " + ip_novo + " activo em " + nome_conta)
-            nets_anexadas_agora.add(nid)
-            falhas_seguidas = 0 # Resetar falhas ao ter sucesso
             
+            ok_egress = self._verificar_egresso(ssh_prim, ip_existente)
+            if not ok_egress:
+                debug_log("Egresso falhou para IP existente " + ip_existente)
+                self._limpar_regras_vm(ssh_prim, ip_existente, tbl)
+                continue
+            
+            register_ip_safe(ip_existente, p_id, "iface", tbl)
+            ips_secundarios_configurados += 1
+            dizer("  ✅ IP secundario EXISTENTE " + ip_existente + " reutilizado em " + nome_conta)
+        
+        # Se ainda precisamos de mais IPs secundários, tentar anexar novas redes
+        ips_secundarios_desejados = MAX_IPS_POR_CONTA - 1
+        ips_secundarios_novos = 0
+        
+        if ips_secundarios_configurados < ips_secundarios_desejados:
+            candidatos = self._descobrir_redes_publicas(nome_conta, server_id)
+            nets_anexadas_agora = set()
+            falhas_seguidas = 0
+            
+            for cand in candidatos:
+                if ips_secundarios_configurados + ips_secundarios_novos >= ips_secundarios_desejados:
+                    break
+                if falhas_seguidas >= MAX_FALHAS_SEGUIDAS_CONTA:
+                    debug_log("Aracloud: " + nome_conta + " atingiu limite de falhas seguidas (" + str(falhas_seguidas) + ")")
+                    break
+                if conta_estado.get("total_ips_unicos", 0) >= MAX_IPS_UNICOS_POR_DIA:
+                    break
+                if GLOBAL.get("emergency_stop"):
+                    break
+                
+                nid = cand["id"]
+                if nid in nets_anexadas_agora:
+                    continue
+                
+                port_novo = self._anexar_interface(nome_conta, server_id, nid)
+                if not port_novo:
+                    falhas_seguidas += 1
+                    continue
+                
+                ip_novo = self._esperar_port_com_ip(nome_conta, port_novo, timeout_seg=60)
+                if not ip_novo or not ip_publico_valido(ip_novo):
+                    self._desanexar_interface(nome_conta, server_id, port_novo)
+                    falhas_seguidas += 1
+                    continue
+                
+                port_info = None
+                try:
+                    r = requests.get(self.network_urls[nome_conta] + "/v2.0/ports/" + str(port_novo),
+                                     headers={"X-Auth-Token": self.tokens[nome_conta]}, timeout=30, verify=False)
+                    if r.status_code == 200:
+                        port_info = r.json().get("port", {})
+                except Exception:
+                    pass
+                
+                if not port_info:
+                    self._desanexar_interface(nome_conta, server_id, port_novo)
+                    falhas_seguidas += 1
+                    continue
+                
+                tbl = get_next_tbl()
+                mac = port_info.get("mac_address", "")
+                net_id = port_info.get("network_id")
+                p_id = port_info.get("id")
+                cidr, gw = self._obter_subnet(nome_conta, net_id)
+                
+                ok_config = self._configurar_iface_vm(ssh_prim, ip_novo, mac, cidr, gw, tbl)
+                if not ok_config:
+                    self._desanexar_interface(nome_conta, server_id, p_id)
+                    falhas_seguidas += 1
+                    continue
+                
+                ok_egress = self._verificar_egresso(ssh_prim, ip_novo)
+                if not ok_egress:
+                    debug_log("Egresso falhou para " + ip_novo + " em " + nome_conta)
+                    self._limpar_regras_vm(ssh_prim, ip_novo, tbl)
+                    self._desanexar_interface(nome_conta, server_id, p_id)
+                    falhas_seguidas += 1
+                    continue
+                
+                register_ip_safe(ip_novo, p_id, "iface", tbl)
+                ips_secundarios_novos += 1
+                dizer("  ✅ IP secundario NOVO " + ip_novo + " criado em " + nome_conta)
+                nets_anexadas_agora.add(nid)
+                falhas_seguidas = 0
+        
+        total_ips_conta = ips_configurados + ips_secundarios_configurados + ips_secundarios_novos
+        dizer("  " + nome_conta + ": " + str(total_ips_conta) + " IPs totais (1 prim + " + str(ips_secundarios_configurados) + " reutilizados + " + str(ips_secundarios_novos) + " novos)")
+        
         GLOBAL["aracloud_contas"][nome_conta] = conta_estado
-        return ips_configurados + ips_secundarios_anexados, True
+        return total_ips_conta, True
 
     def obter_lista_workers(self):
         workers = []
@@ -2610,6 +2708,13 @@ def fechar_canal(canal):
     except Exception:
         pass
 
+def criar_contexto_tls():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_ciphers("DEFAULT@SECLEVEL=1")
+    return ctx
+
 class SSLChannelWrapper:
     def __init__(self, channel, server_hostname, handshake_timeout=20):
         self._channel = channel
@@ -2717,6 +2822,55 @@ def _ler_banner_com_deadline(canal, timeout_total=20):
             break
     txt = buf.decode(errors="ignore").strip()
     return txt if txt else None
+
+def get_timeout(provedor):
+    if provedor in PROVEDORES_ASIATICOS:
+        return SMTP_TIMEOUT_ASIATICO
+    return SMTP_TIMEOUT
+
+def recv_smtp(sock, timeout=None):
+    if timeout is None:
+        timeout = SMTP_RECV_TIMEOUT
+    buf = b""
+    fim = time.time() + timeout
+    while time.time() < fim:
+        try:
+            sock.settimeout(max(1.0, fim - time.time()))
+            d = sock.recv(65536)
+        except socket.timeout:
+            if buf:
+                break
+            continue
+        except Exception:
+            break
+        if not d:
+            break
+        buf += d
+        if b"\r\n" in buf:
+            break
+    txt = buf.decode(errors="ignore").strip()
+    if not txt:
+        return None
+    return txt.split("\r\n")
+
+def classificar_resposta_smtp(code, msg, prov):
+    msg_low = msg.lower()
+    if code == 0:
+        return "DESCONHECIDA", "Sem resposta"
+    if code == 452:
+        return "TOO_MANY", "452 too many recipients"
+    if 400 <= code < 500:
+        throttle_keywords = ["too many", "rate limit", "try again later", "temporarily", "throttl", "limit exceeded", "too fast", "slow down", "please wait", "retry later", "greylist", "temporarily rejected", "please try again", "quota exceeded", "connection limit", "message limit", "recipient limit"]
+        if any(kw in msg_low for kw in throttle_keywords):
+            return "THROTTLE", "Throttling detected"
+        return "TEMPORARIA", "Falha temporaria"
+    if code == 530 and "starttls" in msg_low:
+        return "TLS_OBRIGATORIO", "STARTTLS obrigatorio"
+    if any(kw in msg_low for kw in ["user unknown", "no such user", "does not exist", "invalid recipient", "mailbox not found", "unknown user", "recipient rejected"]):
+        return "USER_UNKNOWN", "Destinatario inexistente"
+    if any(kw in msg_low for kw in ["spam", "blocked", "blacklist", "rbl", "rejected for policy", "not allowed", "reputation"]):
+        return "REPUTACAO", "Problema de reputacao"
+    return "PERMANENTE", "Rejeicao permanente generica"
 
 def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip = worker_ctx.get("ip") if worker_ctx else None
@@ -3040,12 +3194,10 @@ def refresh_spf_bulk(motivo=" "):
         tok = token_para_dominio(domain)
         if not tok:
             continue
-        # CORREÇÃO: Bulk update com 1 único request por domínio contendo todas as contas
         rrsets = [{"subname": c["base"], "type": "TXT", "ttl": DESEC_TTL, "records": spf_records} for c in contas_dom]
         url = "https://desec.io/api/v1/domains/" + domain + "/rrsets/"
         headers = {"Authorization": "Token " + tok, "Content-Type": "application/json"}
         ok = False
-        # Chunk size 250 garante que ~33 rrsets caibam em 1 único request
         for i in range(0, len(rrsets), 250):
             ok, status = desec_put_com_retry(url, headers, rrsets[i:i + 250], domain)
             if not ok:
@@ -3063,7 +3215,13 @@ def fase4_esperar_propagacao():
         dizer("  Fase 4 ja concluida no checkpoint - a saltar")
         return
     dizer("  A aguardar " + str(DNS_PROPAGACAO_SEGUNDOS) + " segundos para propagacao DNS...")
-    time.sleep(DNS_PROPAGACAO_SEGUNDOS)
+    restante = DNS_PROPAGACAO_SEGUNDOS
+    while restante > 0:
+        if GLOBAL.get("emergency_stop"):
+            break
+        passo = min(10, restante)
+        time.sleep(passo)
+        restante -= passo
     dizer("  Propagacao concluida")
     marcar_fase("FASE4_PROPAGACAO", True, "Aguardo de " + str(DNS_PROPAGACAO_SEGUNDOS) + "s concluido")
 
