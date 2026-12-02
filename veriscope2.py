@@ -19,6 +19,7 @@ tráfego de retorno em interfaces secundárias (Policy Based Routing).
 [8] Parser SMTP Multi-linha corrigido (elimina timeouts de 60s no EHLO).
 [9] Dot-stuffing SMTP completo conforme RFC 5321.
 [10] Rate Limit deSEC Thread-Safe com Lock exclusivo.
+[11] CORREÇÃO SINTAXE: Removido 'else:' duplicado na função main().
 """
 import os
 import sys
@@ -119,13 +120,13 @@ DNS_PROPAGACAO_SEGUNDOS = 300
 FINAL_DESTINATARIO = "bingo_192@naver.com"
 DIA_ATUAL = 1
 
-WORKERS_DOWNLOAD = 32000
-WORKERS_MX = 32000
+WORKERS_DOWNLOAD = 32
+WORKERS_MX = 32
 WORKERS_DNS = 32
-WORKERS_ENVIO = 32000
-WORKERS_SCRAPER = 32000
-WORKERS_PROXY_PIPELINE = 32000
-SNAPSHOT_MAX_WORKERS = 32000
+WORKERS_ENVIO = 32
+WORKERS_SCRAPER = 32
+WORKERS_PROXY_PIPELINE = 32
+SNAPSHOT_MAX_WORKERS = 32
 
 APAGAR_PARQUETS_APOS_USO = True
 USAR_SNAPSHOT_PRIMEIRO = True
@@ -4389,18 +4390,18 @@ def main():
                 ar, cr = gerar_relatorio(rt)
                 ok2 = enviar_email_unico(FINAL_DESTINATARIO, ar, cr, cf)
                 dizer("  Relatorio HTML: " + ("OK" if ok2 else "FALHOU"))
-            try:
-                rp = os.path.join(DIR_AUDIT, "relatorio_final.html")
-                with open(rp, "w", encoding="utf-8") as f:
-                    f.write(cr)
-                api = HfApi(token=HF_TOKEN)
-                ts = datetime.now().strftime('%Y%m%d %H%M%S')
-                api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_11" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
-                dizer("  Relatorio enviado para HuggingFace")
-            except Exception as e:
-                dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
-        else:
-            dizer("  Sem conta/template para enviar o relatorio final")
+                try:
+                    rp = os.path.join(DIR_AUDIT, "relatorio_final.html")
+                    with open(rp, "w", encoding="utf-8") as f:
+                        f.write(cr)
+                    api = HfApi(token=HF_TOKEN)
+                    ts = datetime.now().strftime('%Y%m%d %H%M%S')
+                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_11" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
+                    dizer("  Relatorio enviado para HuggingFace")
+                except Exception as e:
+                    dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
+            else:
+                dizer("  Sem conta/template para enviar o relatorio final")
         try:
             upload_unknowns_hf()
         except Exception as e:
