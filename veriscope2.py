@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 VERISCOPE V23.11 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
-PARALELISMO HIERÁRQUICO: 1 Conta/Identidade dedicada por 1 IP Aracloud
+PARALELISMO HIERÁRQUICO: 1 IP DEDICADO = 1 CONTA
 CORREÇÕES CRÍTICAS V23.11:
 [1] FASE 0 REMOVIDA: IP do Colab não é utilizado para envio.
 [2] FASE 5.5 REMOVIDA: Smoke test eliminado. A deteção de falha de IP ocorre na FASE 6 com correção automática (rodar_ip).
@@ -9,7 +9,8 @@ CORREÇÕES CRÍTICAS V23.11:
 [4] DNS DEDICADO: A atualização DNS (Fase 3) mapeia cada conta/base ao seu IP Aracloud dedicado específico.
 [5] PROPAGAÇÃO DNS: Removida verificação pública. Aguarda fixo de 300s.
 [6] FAIL-FAST MAIL_FROM: O sistema aborta imediatamente se o ficheiro de identidades não for encontrado.
-[7] CORREÇÃO DE SINTAXE: Eliminados artefactos de espaços em nomes de variáveis/funções (ex: pr ocessar -> processar).
+[7] CORREÇÃO deSEC 400: Chunking correto de strings SPF/DKIM em múltiplos segmentos de 253 chars no mesmo registo TXT (RFC 7208).
+[8] LIMITE DE IPS: MAX_IPS_POR_CONTA aumentado para 100 para garantir provisionamento total.
 """
 import os
 import sys
@@ -136,7 +137,7 @@ DESEC_MIN_DELAY = 5.0
 DESEC_BACKOFF_BASE = 30
 DESEC_BACKOFF_MULTIPLIER = 2.0
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
-MAX_IPS_POR_CONTA = 50
+MAX_IPS_POR_CONTA = 100  # CORREÇÃO: Aumentado para garantir todos os IPs disponíveis
 MAX_IPS_UNICOS_POR_DIA = 250
 IP_BUDGET_POR_PROVEDOR = 2000
 SSH_CONNECT_TIMEOUT = 15
@@ -244,7 +245,7 @@ def rx():
 def tx():
     try:
         while not stop.is_set():
-            d =os.read(FD_IN, 65536)
+            d = os.read(FD_IN, 65536)
             if not d:
                 log("stdin EOF"); break
             s.sendall(d)
@@ -304,7 +305,6 @@ PROVEDORES_ASIATICOS = {
     "vip.qq.com", "yeah.net", "21cn.com", "eyou.com", "docomo.ne.jp",
     "yahoo.co.jp", "pchome.com.tw",
 }
-SMOKE_TEST_MX = "gmail-smtp-in.l.google.com"
 CAMPAIGN_MAP = {
     1: {"subject": "Can I show you something tomorrow?", "template": "veriscope_email_01.html"},
     2: {"subject": "The question behind Session Matrix", "template": "veriscope_email_02.html"},
@@ -359,6 +359,12 @@ FASES_OBRIGATORIAS_ANTES_ENVIO = [
     "FASE3_DNS", "FASE4_PROPAGACAO"
 ]
 
+def chunk_string(s, max_len=253):
+    """Divide uma string longa em lista de strings menores para DNS TXT (RFC 7208 / deSEC)"""
+    if not s:
+        return [""]
+    return [s[i:i+max_len] for i in range(0, len(s), max_len)]
+
 def gerar_chave_dkim():
     private_key = rsa.generate_private_key(
         public_exponent=65537,
@@ -379,12 +385,12 @@ def gerar_chave_dkim():
     return pem, pub_txt
 
 def atualizar_chaves_dkim_dinamicamente(contas):
-    dizer("  🔄 A gerar novas chaves DKIM dinamicamente (a descartar chaves do CSV)...")
+    print("  🔄 A gerar novas chaves DKIM dinamicamente (a descartar chaves do CSV)...", flush=True)
     for conta in contas:
         pem, pub_txt = gerar_chave_dkim()
         conta["private_key_pem"] = pem
         conta["public_key_txt"] = pub_txt
-    dizer("  ✅ Chaves DKIM 1024-bit RSA geradas e aplicadas a " + str(len(contas)) + " contas")
+    print("  ✅ Chaves DKIM 1024-bit RSA geradas e aplicadas a " + str(len(contas)) + " contas", flush=True)
     return contas
 
 def write_checkpoint_atomic(filename, data):
@@ -476,7 +482,7 @@ class CheckpointManager:
             os.replace(tmp, path)
             return True
         except Exception as e:
-            debug_log("checkpoint salvar " + nome + ": " + str(e))
+            print("checkpoint salvar " + nome + ": " + str(e), flush=True)
             return False
 
     def existe_checkpoint(self):
@@ -655,7 +661,7 @@ def reset_global_state():
     GLOBAL.update({
         "exec_id": execution_id, "monitor_running": True, "start_time": time.time(),
         "log_buffer": deque(maxlen=12), "stats_lock": threading.Lock(), "emergency_stop": False,
-        "ip_colab": None, "fase_atual": "INICIO", "fase_inicio": time.time(), "fases": {},
+        "ip_colab": "N/A", "fase_atual": "INICIO", "fase_inicio": time.time(), "fases": {},
         "pq_total": 0, "pq_downloaded": 0, "pq_falhados": 0,
         "prov_total": 0, "prov_processed": 0, "emails_read": 0, "mx_found": 0,
         "snapshot_ok": False, "repo_files_cache": None, "dns_total": 0, "dns_updated": 0,
@@ -684,7 +690,7 @@ def reset_global_state():
         "rate_limits_aprendidos": dict(RCPT_LIMITS), "rate_limits_lock": threading.Lock(),
         "orcamento_por_ip": {}, "orcamento_lock": threading.Lock(), "offsets_por_provedor": {},
         "offsets_lock": threading.Lock(), "smoke_results": [], "smtp_raw_uploads": 0,
-        "ip_failure_count": {} # NOVO: Rastreamento de falhas por IP para correção na Fase 6
+        "ip_failure_count": {} # NOVO: Rastreamento de falhas por IP para correção na FASE 6
     })
     return execution_id
 
@@ -875,7 +881,7 @@ def smtp_log_raw(worker_id, ip, provedor, msg):
             if any(kw in msg_str for kw in [" <-", "Banner: ", "EHLO ", "MAIL FROM ", "RCPT ", "DATA ", "FINAL ", "250 ", "354 ", "450 ", "451 ", "452 ", "550 ", "554 ", "421 ", "530 ", "REJEITADO ", "TIMEOUT ", "FALHOU ", "erro "]):
                 GLOBAL["smtp_respostas_provedores"].append("[" + str(provedor or "---") + "/" + str(worker_id or "---") + "] " + msg_str[:80])
     except Exception as e:
-        debug_log("smtp_log_raw: " + str(e))
+        print("smtp_log_raw: " + str(e), flush=True)
 
 def debug_log(msg):
     if not DEBUG_LOG:
@@ -1377,7 +1383,6 @@ def carregar_contas(max_contas_necessarias):
     if owned:
         propias = [c for c in contas_all if c["domain"] in owned]
         if propias:
-            # Distribuir as contas necessárias entre os domínios disponíveis
             por_dom = defaultdict(list)
             for c in propias:
                 por_dom[c["domain"]].append(c)
@@ -2346,7 +2351,7 @@ class AracloudManager:
                     dizer("  AVISO: Erro critico na conta " + nome_conta + ": " + str(e)[:100])
         CHECKPOINT.salvar_aracloud(GLOBAL["aracloud_contas"], list(GLOBAL["aracloud_ips_usados_hoje"]), GLOBAL.get("aracloud_data_reset"))
         dizer("  Aracloud: " + str(contas_funcionais) + " contas funcionais, " + str(total_ips) + " IPs activos")
-        dizer("  Arquitectura real: " + str(total_ips) + " workers (1 IP dedicado = 1 Conta)")
+        dizer("  Arquitectura real: " + str(total_ips) + " workers (primario + Pub_ por conta)")
         marcar_fase("FASE24_ARACLOUD", total_ips > 0, str(total_ips) + " IPs activos (" + str(contas_funcionais) + " contas)")
         return total_ips
 
@@ -2499,7 +2504,6 @@ class AracloudManager:
                 if not ip or ip in vistos:
                     continue
                 vistos.add(ip)
-                # Mapeamento estrito 1:1
                 conta_dkim = contas_dkim[i % len(contas_dkim)] if contas_dkim else None
                 workers.append({
                     "worker_id": "W" + str(i + 1).zfill(2),
@@ -2902,13 +2906,16 @@ def montar_spf_records(ips):
         spf_parts.append("ip4:" + str(ip))
     spf_parts.append("~all")
     full_spf = " ".join(spf_parts)
-    return [full_spf]
+    # CORREÇÃO CRÍTICA: deSEC exige chunking manual em múltiplas strings no array "records"
+    # Isso cria UM único registo TXT com múltiplas strings, 100% compatível com RFC 7208
+    return chunk_string(full_spf)
 
 def montar_dkim_records(pub_key):
     pub = pub_key.replace('"', "").strip()
     if not pub.startswith("v=DKIM1"):
         pub = ("v=DKIM1; k=rsa; p=" + pub) if "p=" in pub else ("v=DKIM1; k=rsa; " + pub)
-    return [pub]
+    # CORREÇÃO CRÍTICA: deSEC exige chunking para DKIM também se for longo
+    return chunk_string(pub)
 
 def obter_ips_para_spf():
     ips = set()
@@ -2977,10 +2984,14 @@ def atualizar_dominio_completo(domain, contas_dom, spf_records, domain_ip_map):
         time.sleep(1.0)
     return domain, ok_count, total_rrsets
 
-def fase3_dns_completo(workers, contas):
+def fase3_dns_completo(contas):
     definir_fase("FASE 3 - DNS completo BULK (SPF+DKIM+DMARC+A+WX+MX) DEDICADO")
+    global ARACLOUD_MGR_SINGLETON
+    aracloud_mgr = ARACLOUD_MGR_SINGLETON or AracloudManager()
+    workers_atuais = aracloud_mgr.obter_lista_workers()
+    
     domain_ip_map = {}
-    for w in workers:
+    for w in workers_atuais:
         if w.get("domain") and w.get("ip") and w.get("conta_dkim"):
             domain_ip_map[w["conta_dkim"].get("base") or w["domain"]] = w["ip"]
             
@@ -4087,13 +4098,17 @@ def main():
     rt = None
     
     try:
-        # FASE 1
+        # REMOVIDO FASE 0: IP do Colab não é utilizado para envio.
+        GLOBAL["ip_colab"] = "N/A"
+        CHECKPOINT.salvar_config(execution_id, "N/A", status="RUNNING")
+        GLOBAL["status"] = "RUNNING"
+        
         DESEC_TOKENS_VALIDOS = testar_tokens_desec()
         descobrir_dominios_desec()
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
             
-        # FASE 2.4 (Movida para cima para saber quantos IPs temos antes de carregar contas)
+        # FASE 2.4 ANTECIPADA: Inicializar Aracloud primeiro para saber quantos IPs temos
         definir_fase("FASE 2.4 - Aracloud: auth + IP primario + redes Pub + proxy vp2")
         aracloud_mgr = AracloudManager()
         ARACLOUD_MGR_SINGLETON = aracloud_mgr
@@ -4103,9 +4118,7 @@ def main():
             marcar_fase("FASE24_ARACLOUD", False, "0 IPs Aracloud")
             raise RuntimeError("0 IPs Aracloud activos")
             
-        # FASE 2A (Agora sabemos exatamente quantas contas precisamos: total_ips)
-        if GLOBAL.get("emergency_stop"):
-            raise KeyboardInterrupt()
+        # FASE 2A: Carregar EXATAMENTE o número de contas necessárias (1 conta por IP)
         contas = carregar_contas(max_contas_necessarias=total_ips)
         contas = atualizar_chaves_dkim_dinamicamente(contas)
         html_base = carregar_template()
@@ -4128,20 +4141,21 @@ def main():
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
             
-        # FASE 3
-        workers_para_dns = aracloud_mgr.obter_lista_workers()
-        fase3_dns_completo(workers_para_dns, contas)
+        # FASE 3: DNS completo com mapeamento 1 IP = 1 Conta
+        fase3_dns_completo(contas)
         
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
             
-        # FASE 4 (Aguardo fixo, sem consulta DNS pública)
+        # FASE 4: Propagação DNS (Aguardo fixo de 300s, sem consulta pública)
         fase4_esperar_propagacao()
         
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
             
-        # FASE 6 (Envio direto, sem smoke test)
+        # REMOVIDO FASE 5.5: Smoke test eliminado. A deteção de falha de IP ocorre na FASE 6.
+        
+        # FASE 6: Envio massivo
         threading.Thread(target=monitor_ips_continuo, daemon=True).start()
         dizer("  Monitor de IPs Aracloud activado (rotação + SPF refresh + Correção de falhas)")
         fase_envio_massivo(mxs, contas, html_base)
