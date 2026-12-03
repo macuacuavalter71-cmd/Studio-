@@ -3,36 +3,35 @@
 VERISCOPE V23.11 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: Todos os IPs Aracloud ativos em simultâneo
 CORREÇÕES CRÍTICAS V23.11:
-[1] CORREÇÃO CRÍTICA DNS (Erro 400 deSEC): Removido o chunking manual de 255 chars 
-    em SPF e DKIM. A API do deSEC espera uma única string por registo TXT e faz o 
-    chunking automático. O chunking manual criava múltiplos registos TXT, violando 
-    o RFC 7208 (SPF) e causando rejeição 400 Bad Request.
-[2] CORREÇÃO CRÍTICA DE REDE (Proxy vp2 exit 3): Mapeamento do hostname da VM no 
-    /etc/hosts para evitar o erro "sudo: unable to resolve host" que matava o proxy.
-[3] CORREÇÃO CRÍTICA DNS VM: /etc/resolv.conf protegido com chattr +i e DNS fixo 
-    (1.1.1.1 / 8.8.8.8) para evitar que dhclient ou systemd-resolved sobrescrevam.
-[4] CORREÇÃO CRÍTICA FASE 2.5: Paralelismo real com ThreadPoolExecutor para 
-    inicializar todas as contas Aracloud em simultâneo (de 30min para 1-2min).
-[5] DKIM 100% DINÂMICO: Chaves RSA 1024-bit geradas em memória a cada execução, 
-    substituindo completamente as chaves obsoletas do CSV.
+[1] CORREÇÃO CRÍTICA DNS (Erro 400 deSEC): Removido o chunking manual de 255 chars
+em SPF e DKIM. A API do deSEC espera uma única string por registo TXT e faz o
+chunking automático. O chunking manual criava múltiplos registos TXT, violando
+o RFC 7208 (SPF) e causando rejeição 400 Bad Request.
+[2] CORREÇÃO CRÍTICA DE REDE (Proxy vp2 exit 3): Mapeamento do hostname da VM no
+/etc/hosts para evitar o erro "sudo: unable to resolve host" que matava o proxy.
+[3] CORREÇÃO CRÍTICA DNS VM: /etc/resolv.conf protegido com chattr +i e DNS fixo
+(1.1.1.1 / 8.8.8.8) para evitar que dhclient ou systemd-resolved sobrescrevam.
+[4] CORREÇÃO CRÍTICA FASE 2.5: Paralelismo real com ThreadPoolExecutor para
+inicializar todas as contas Aracloud em simultâneo (de 30min para 1-2min).
+[5] DKIM 100% DINÂMICO: Chaves RSA 1024-bit geradas em memória a cada execução,
+substituindo completamente as chaves obsoletas do CSV.
 [6] STARTTLS automático dentro do proxy vp2 na VM + Wrapper TLS para fallback.
-[7] Desativação do rp_filter (Reverse Path Filtering) no Linux para permitir 
-    tráfego de retorno em interfaces secundárias (Policy Based Routing).
-
+[7] Desativação do rp_filter (Reverse Path Filtering) no Linux para permitir
+tráfego de retorno em interfaces secundárias (Policy Based Routing).
 AUDITORIA V23.11-AUDIT (esta entrega):
 [A] install_packages: corrigido com mapa de nomes de import reais
-    (dnspython->dns, dkimpy->dkim, pysocks->socks). Antes, 3 pip installs
-    desnecessários executavam em cada run.
+(dnspython->dns, dkimpy->dkim, pysocks->socks). Antes, 3 pip installs
+desnecessários executavam em cada run.
 [B] VP_SCRIPT: parsing de respostas SMTP multi-linha corrigido para
-    distinguir "250-<continuacao>" de "250 <final>" (RFC 5321). Antes,
-    o proxy vp2 abortava o EHLO logo na primeira linha "250-..." em
-    buffering desfavorável.
+distinguir "250-<continuacao>" de "250 <final>" (RFC 5321). Antes,
+o proxy vp2 abortava o EHLO logo na primeira linha "250-..." em
+buffering desfavorável.
 [C] obter_ip_colab: validação trocada de socket.inet_aton (só IPv4)
-    para ipaddress.ip_address (IPv4+IPv6), evitando excepção em
-    ambientes Colab com egress IPv6.
+para ipaddress.ip_address (IPv4+IPv6), evitando excepção em
+ambientes Colab com egress IPv6.
 [D] resolver_mx_um: função terminada (estava truncada no ficheiro
-    original) com except explícito para NXDOMAIN/NoAnswer/NoNameservers
-    e except genérico com debug_log, devolvendo (prov, None).
+original) com except explícito para NXDOMAIN/NoAnswer/NoNameservers
+e except genérico com debug_log, devolvendo (prov, None).
 [E] Verificações de consistência de locks, deques e semáforos globais.
 """
 import os
@@ -43,7 +42,7 @@ import socket
 import json
 import tempfile
 import base64
-import ipaddress  # [C] necessário para validação IPv4/IPv6
+import ipaddress
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.backends import default_backend
@@ -60,8 +59,8 @@ os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "120"
 os.environ["PYTHONUNBUFFERED"] = "1"
 
 import subprocess
+
 def install_packages():
-    # [A] Mapa explícito pacote pip -> nome real do módulo a importar
     pkg_import_map = {
         "requests": "requests",
         "dnspython": "dns",
@@ -129,7 +128,7 @@ GLOBAL_FILEWRITE_SEMAPHORE = threading.Semaphore(32)
 UNKNOWN_FILE_LOCK = threading.Lock()
 ACEITES_FILE_LOCK = threading.Lock()
 REJEICOES_FILE_LOCK = threading.Lock()
-GLOBAL_IP_REG_LOCK = threading.Lock()  # NOVO V23.11: Protege listas globais de IPs no paralelismo
+GLOBAL_IP_REG_LOCK = threading.Lock()
 
 HF_LOGS_REPO = "Valter3B/Campaign_Logs"
 HF_TRADER_REPO = "Valter3B/Trader_Emails"
@@ -192,8 +191,6 @@ ARACLOUD_MGR_SINGLETON = None
 SMTP_RAW_UPLOAD_INTERVAL = 300
 VP_VERSION = "vp2-starttls-20261128"
 
-# [B] VP_SCRIPT com parsing SMTP multi-linha correcto (distingue
-#     "NNN-<continuacao>" de "NNN <final>" — RFC 5321 §4.2)
 VP_SCRIPT = r'''
 import socket, sys, os, threading, time, ssl
 FD_IN, FD_OUT, FD_ERR = 0, 1, 2
@@ -203,14 +200,9 @@ def log(m):
 def bye(code):
     try: os._exit(code)
     except Exception: os._exit(code)
-
 def _is_final_line(line):
-    # Linha SMTP final: "NNN <texto>" (espaço no índice 3).
-    # Linha de continuação: "NNN-<texto>" (hífen). Linha vazia: ignorar.
     return len(line) >= 4 and line[:3].isdigit() and line[3:4] == b" "
-
 def _read_smtp_response(sock):
-    """Lê uma resposta SMTP multi-linha completa (RFC 5321 §4.2)."""
     buf = b""
     while True:
         chunk = sock.recv(4096)
@@ -222,12 +214,10 @@ def _read_smtp_response(sock):
             if _is_final_line(ln):
                 return buf
     return buf
-
 try:
     mx, porta, src = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 except Exception as e:
     log("args invalidos: " + str(e)); bye(2)
-
 s = None
 try:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -248,7 +238,6 @@ try:
     log("ligado a " + mx + ":" + str(porta))
 except Exception as e:
     log("FALHA connect/bind: " + repr(e)); bye(3)
-
 try:
     s.settimeout(15)
     banner = s.recv(4096).decode(errors="ignore")
@@ -273,9 +262,7 @@ try:
 except Exception as e:
     log("Erro no handshake/STARTTLS: " + repr(e) + " - continuando em claro")
     s.settimeout(None)
-
 stop = threading.Event()
-
 def rx():
     try:
         while not stop.is_set():
@@ -290,7 +277,6 @@ def rx():
         try: s.shutdown(socket.SHUT_RDWR)
         except Exception: pass
         bye(0)
-
 def tx():
     try:
         while not stop.is_set():
@@ -304,7 +290,6 @@ def tx():
         stop.set()
         try: s.shutdown(socket.SHUT_RDWR)
         except Exception: pass
-
 threading.Thread(target=rx, daemon=True).start()
 threading.Thread(target=tx, daemon=True).start()
 log("READY")
@@ -677,6 +662,7 @@ class CheckpointManager:
             self._salvar_um(nome)
 
 CHECKPOINT = CheckpointManager()
+
 GLOBAL = {}
 LOG_FILE = None
 SMTP_LOG = None
@@ -879,7 +865,7 @@ def excepthook_cru(exc_type, exc_value, exc_traceback):
         CHECKPOINT.salvar_tudo()
     except Exception:
         pass
-    sys.__excepthook__(exc_type, exc_value, exc_traceback)
+    sys.excepthook(exc_type, exc_value, exc_traceback)
 
 sys.excepthook = excepthook_cru
 
@@ -1017,7 +1003,7 @@ def download_all_checkpoints_from_hf():
                 dizer("  Baixado: " + nome)
             except Exception:
                 pass
-        map_files = {"user_unknowns_acumulado.csv": UNKNOWN_FILE_LOCAL, "aceites_finais.csv": SAIDA_ACEITES, "rejeicoes_finais.csv": SAIDA_REJEICOES}
+        map_files = {"user_unknowns_acumulado.csv": UNKNOWN_FILE_LOCAL, "aceites_finais.csv": SAIDA_ACEITES, "rejeicoes_finais.csv": SAIDA_REJEICAOES}
         for fname, dest in map_files.items():
             try:
                 local = hf_hub_download(repo_id=HF_LOGS_REPO, filename="results/" + fname, repo_type="dataset", token=HF_TOKEN, force_download=True)
@@ -1169,7 +1155,6 @@ def render_dashboard_text():
                 greylist_pend += sum(1 for it in itens if it.get("retry_em", 0) > agora)
     except Exception:
         pass
-
     print(CLEAR_SCREEN, end="", flush=True)
     print("╔" + "═" * 76 + "╗", flush=True)
     print("║  🚀 VERISCOPE V23.11| " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
@@ -1322,7 +1307,6 @@ def obter_ip_colab():
     if config.get("ip_colab"):
         ip = config["ip_colab"]
         try:
-            # [C] validação IPv4 ou IPv6
             ipaddress.ip_address(ip)
             GLOBAL["ip_colab"] = ip
             dizer("  IP recuperado do checkpoint: " + ip)
@@ -1336,7 +1320,6 @@ def obter_ip_colab():
         try:
             r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
             ip = r.text.strip()
-            # [C] validação IPv4 ou IPv6
             ipaddress.ip_address(ip)
             ips.append(ip)
         except Exception:
@@ -1539,9 +1522,6 @@ def descobrir_provedores_reais():
     return sorted(provs)
 
 def resolver_mx_um(prov):
-    # [D] função terminada — o ficheiro original estava truncado no fim
-    # deste bloco; a conclusão abaixo é a única tecnicamente coerente com
-    # o resto do ficheiro (ver relatório, secção 4).
     try:
         ans = dns.resolver.resolve(prov, 'MX')
         mxs = sorted([(r.preference, str(r.exchange).rstrip('.')) for r in ans])
@@ -1554,34 +1534,6 @@ def resolver_mx_um(prov):
     except Exception as e:
         debug_log("resolver_mx_um " + str(prov) + " erro: " + str(e)[:120])
         return prov, None
-# =============================================================================
-# veriscope2_parte2.py  — VERSÃO CORRIGIDA
-# =============================================================================
-# NOTA: Este ficheiro é um FRAGMENTO do projecto Veriscope2. Começa a meio da
-# função `resolver_mx_um` (falta o `try:` que precede o `except Exception:`
-# da primeira linha) e termina em `montar_spf_records`. As correcções aplicadas
-# estão marcadas com `# [CORRIGIDO]`. Todas as restantes linhas são as originais.
-#
-# Depêndencias assumidas de parte1:
-#   import os, re, ssl, csv, gc, json, time, socket, shutil, threading,
-#          traceback, concurrent, concurrent.futures
-#   from datetime import datetime, timezone
-#   from collections import defaultdict
-#   import requests, paramiko, pyarrow as pq
-#   from huggingface_hub import HfApi, snapshot_download, hf_hub_download
-#   + constantes (GLOBAL, CHECKPOINT, HF_TOKEN, VP_SCRIPT, VP_VERSION, ...)
-#   + helpers (dizer, debug_log, marcar_fase, definir_fase, ...)
-# =============================================================================
-
-except Exception:
-        fb = {
-            "naver.com": ["mx1.mail.naver.com", "mx2.mail.naver.com"],
-            "gmail.com": ["gmail-smtp-in.l.google.com"],
-            "googlemail.com": ["gmail-smtp-in.l.google.com"],
-            "mail.ru": ["mxs.mail.ru"], "bk.ru": ["mxs.mail.ru"],
-            "list.ru": ["mxs.mail.ru"], "inbox.ru": ["mxs.mail.ru"]
-        }
-        return (prov, fb.get(prov, None))
 
 def resolver_mxs_paralelo(provedores):
     dizer("A resolver MX de " + str(len(provedores)) + " provedores...")
@@ -1591,8 +1543,8 @@ def resolver_mxs_paralelo(provedores):
         for prov, mxs in ex.map(resolver_mx_um, provedores):
             if mxs:
                 out[prov] = mxs
-                with GLOBAL["stats_lock"]:
-                    GLOBAL["mx_found"] += len(mxs)
+    with GLOBAL["stats_lock"]:
+        GLOBAL["mx_found"] += len(mxs)
     dizer("Provedores com MX valido: " + str(len(out)) + " | MXs totais: " + str(GLOBAL["mx_found"]))
     marcar_fase("FASE2B_MX", len(out) > 0, str(len(out)) + "/" + str(len(provedores)) + " com MX")
     return out
@@ -1798,9 +1750,9 @@ def processar_provedor_emails(args):
                                 os.remove(origem)
                         except Exception:
                             pass
-            fout.flush()
-            os.fsync(fout.fileno())
-            os.replace(temp_path, path)
+                fout.flush()
+                os.fsync(fout.fileno())
+        os.replace(temp_path, path)
     except Exception as e:
         debug_log("processar " + str(prov) + ": " + str(e)[:200])
         try:
@@ -2249,9 +2201,6 @@ class AracloudManager:
                 if ver_remota == VP_VERSION:
                     return True
                 debug_log("proxy VM desactualizado: remoto='" + ver_remota + "' esperado='" + VP_VERSION + "' -> a reescrever")
-            
-            # CORREÇÃO V23.11: Mapear o hostname da VM no /etc/hosts para evitar o erro
-            # "sudo: unable to resolve host" que matava o proxy vp2 com exit 3
             cmd = (
                 "sudo sh -c 'grep -q \"127.0.0.1 $(hostname)\" /etc/hosts || echo \"127.0.0.1 $(hostname)\" >> /etc/hosts'; "
                 "cat > /tmp/vp.py <<'VPEOF'\n" + VP_SCRIPT.strip() + "\nVPEOF\n"
@@ -2283,16 +2232,10 @@ class AracloudManager:
                 prefixo = cidr.split("/")[1]
         except Exception:
             pass
-        
         if mac_novo:
             cmd_iface = "IFACE=$(ip -o link | grep -i '" + str(mac_novo) + "' | head -n1 | awk -F': ' '{print $2}' | cut -d'@' -f1); "
         else:
             cmd_iface = "IFACE=$(ip -o link | grep -v 'lo' | grep -v '@' | awk -F': ' '{print $2}' | grep -v '^eth0$' | grep -v '^ens' | head -n1); "
-
-        # CORREÇÃO V23.11: 
-        # 1) Desativar rp_filter para permitir tráfego de retorno em interfaces secundárias
-        # 2) Proteger /etc/resolv.conf com chattr +i e forçar DNS público (1.1.1.1 / 8.8.8.8)
-        # 3) Removido dhclient (causava overwrite do DNS e bloqueava a execução)
         cmd = (
             cmd_iface +
             "if [ -z \"$IFACE\" ]; then echo SEMIFACE; exit 0; fi; "
@@ -2410,11 +2353,6 @@ class AracloudManager:
             GLOBAL["aracloud_ips_usados_hoje"] = set()
             GLOBAL["aracloud_data_reset"] = hoje
 
-    # CORREÇÃO V23.11: Thread-safe com lock duplo (conta + global)
-    # [CORRIGIDO L1] Deduplicação: em re-execução no mesmo dia UTC, o mesmo IP
-    # (primário ou secundário) pode chegar aqui duas vezes; sem esta guarda,
-    # conta_estado["ips_ativos"] duplicava entradas e total_ips_unicos era
-    # inflacionado, podendo bloquear MAX_IPS_UNICOS_POR_DIA indevidamente.
     def _registar_ip(self, conta_estado, ip, item_id, tipo, ssh_client, tbl=None, conta_lock=None):
         if conta_lock:
             with conta_lock:
@@ -2431,7 +2369,6 @@ class AracloudManager:
             conta_estado["ips_ativos"].append({"ip": ip, "id": item_id, "tipo": tipo, "tbl": tbl})
             if tipo != "primario":
                 conta_estado["total_ips_unicos"] = conta_estado.get("total_ips_unicos", 0) + 1
-        
         with GLOBAL_IP_REG_LOCK:
             GLOBAL["aracloud_ips_usados_hoje"].add(ip)
             if ip not in GLOBAL["aracloud_ips_ativos"]:
@@ -2459,26 +2396,19 @@ class AracloudManager:
             debug_log("aracloud subnet " + nome_conta + ": " + str(e)[:160])
         return None, None
 
-    # CORREÇÃO V23.11: Paralelismo real na FASE 2.5
-    # Todas as contas Aracloud são inicializadas em simultâneo (1 worker por conta)
-    # e, dentro de cada conta, os IPs secundários são configurados 4 a 4 em paralelo
     def inicializar(self):
         self._reset_diario_se_necessario()
         credenciais = self._carregar_credenciais_hf()
         dizer("  Aracloud: " + str(len(credenciais)) + " contas com credenciais")
-        
         total_ips = 0
         contas_funcionais = 0
-        
         max_workers_contas = min(12, len(credenciais) or 1)
         dizer("  🚀 A inicializar " + str(len(credenciais)) + " contas em paralelo (" + str(max_workers_contas) + " workers)...")
-        
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers_contas) as executor:
             future_to_conta = {
                 executor.submit(self._inicializar_conta, nome_conta, dados): nome_conta 
                 for nome_conta, dados in credenciais.items()
             }
-            
             for future in concurrent.futures.as_completed(future_to_conta):
                 nome_conta = future_to_conta[future]
                 try:
@@ -2489,7 +2419,6 @@ class AracloudManager:
                 except Exception as e:
                     debug_log("Erro critico na conta " + nome_conta + ": " + traceback.format_exc())
                     dizer("  AVISO: Erro critico na conta " + nome_conta + ": " + str(e)[:100])
-
         CHECKPOINT.salvar_aracloud(GLOBAL["aracloud_contas"], list(GLOBAL["aracloud_ips_usados_hoje"]), GLOBAL.get("aracloud_data_reset"))
         dizer("  Aracloud: " + str(contas_funcionais) + " contas funcionais, " + str(total_ips) + " IPs activos")
         dizer("  Arquitectura real: " + str(total_ips) + " workers (primario + Pub_ por conta)")
@@ -2499,38 +2428,31 @@ class AracloudManager:
     def _inicializar_conta(self, nome_conta, dados):
         if GLOBAL.get("emergency_stop"):
             return 0, False
-            
         cred = dados["cred"]
         pem_path = dados["pem_path"]
         if not pem_path:
             dizer("  AVISO: " + nome_conta + " sem k.pem - saltado")
             return 0, False
-            
         token = self._autenticar(nome_conta, cred)
         if not token:
             dizer("  AVISO: falha de autenticacao em " + nome_conta)
             return 0, False
-            
         server_id = self._listar_servidor(nome_conta, cred)
         if not server_id:
             dizer("  AVISO: servidor nao encontrado em " + nome_conta)
             return 0, False
-            
         ports = self._obter_ports_servidor(nome_conta, server_id)
         port_id = ports[0].get("id") if ports else None
-        
         conta_estado = GLOBAL["aracloud_contas"].get(nome_conta, {}) or {}
         conta_estado["server_id"] = server_id
         conta_estado["port_id"] = port_id
         conta_estado["pem_path"] = pem_path
-        
         hoje = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if conta_estado.get("data") != hoje:
             conta_estado["total_ips_unicos"] = 0
             conta_estado["data"] = hoje
             conta_estado["tbl_counter"] = 0
             conta_estado["ips_ativos"] = []
-            
         ips_base = self._ips_publicos_servidor(nome_conta, server_id)
         primary_ip = None
         ssh_prim = None
@@ -2540,51 +2462,532 @@ class AracloudManager:
                 primary_ip = ipb
                 ssh_prim = cli
                 break
-                
         if not primary_ip:
             dizer("  AVISO: " + nome_conta + " sem IP publico acessivel por SSH - saltado")
             GLOBAL["aracloud_contas"][nome_conta] = conta_estado
             return 0, False
-            
         if self._garantir_proxy_vm(ssh_prim, forcar=True):
             dizer("  ✅ Proxy " + VP_VERSION + " instalado em " + nome_conta + " (" + primary_ip + ")")
         else:
             dizer("  ⚠️ FALHA ao instalar proxy em " + nome_conta + " - envios vao cair no fallback")
-            
         conta_lock = threading.Lock()
-        
         def get_next_tbl():
             with conta_lock:
                 tbl = 100 + int(conta_estado.get("tbl_counter", 0))
                 conta_estado["tbl_counter"] = int(conta_estado.get("tbl_counter", 0)) + 1
                 return tbl
-
         def register_ip_safe(ip, item_id, tipo, tbl):
             self._registar_ip(conta_estado, ip, item_id, tipo, ssh_prim, tbl, conta_lock)
-                
         self._registar_ip(conta_estado, primary_ip, None, "primario", ssh_prim, None, conta_lock)
         ips_configurados = 1
-        
         tasks = []
-        
-        # 1. Preparar IPs secundários já existentes
         for p in ports[1:]:
             if len(conta_estado["ips_ativos"]) + len(tasks) >= MAX_IPS_POR_CONTA:
                 break
-            fixed = [fx.get("
-# deSEC faz chunking automático - enviamos a string completa
+            fixed = [fx.get("ip_address") for fx in p.get("fixed_ips", []) if fx.get("ip_address")]
+            if not fixed: continue
+            ip_addr = fixed[0]
+            if not ip_publico_valido(ip_addr): continue
+            tbl = get_next_tbl()
+            tasks.append((p, ip_addr, tbl, False))
+        candidatos = self._descobrir_redes_publicas(nome_conta, server_id)
+        nets_anexadas_agora = set()
+        falhas_seguidas = 0
+        for cand in candidatos:
+            if len(conta_estado["ips_ativos"]) + len(tasks) >= MAX_IPS_POR_CONTA:
+                break
+            if falhas_seguidas >= MAX_FALHAS_SEGUIDAS_CONTA:
+                break
+            if conta_estado.get("total_ips_unicos", 0) >= MAX_IPS_UNICOS_POR_DIA:
+                break
+            if GLOBAL.get("emergency_stop"):
+                break
+            nid = cand["id"]
+            if nid in nets_anexadas_agora: continue
+            port_novo = self._anexar_interface(nome_conta, server_id, nid)
+            if not port_novo:
+                falhas_seguidas += 1
+                continue
+            ip_novo = self._esperar_port_com_ip(nome_conta, port_novo, timeout_seg=60)
+            if not ip_novo or not ip_publico_valido(ip_novo):
+                self._desanexar_interface(nome_conta, server_id, port_novo)
+                falhas_seguidas += 1
+                continue
+            port_info = None
+            try:
+                r = requests.get(self.network_urls[nome_conta] + "/v2.0/ports/" + str(port_novo),
+                                 headers={"X-Auth-Token": self.tokens[nome_conta]}, timeout=30, verify=False)
+                if r.status_code == 200: port_info = r.json().get("port", {})
+            except Exception: pass
+            if not port_info:
+                self._desanexar_interface(nome_conta, server_id, port_novo)
+                falhas_seguidas += 1
+                continue
+            tbl = get_next_tbl()
+            tasks.append((port_info, ip_novo, tbl, True))
+            nets_anexadas_agora.add(nid)
+            falhas_seguidas = 0
+        ips_sucesso = 0
+        if tasks:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                def _run_task(task_args):
+                    port_obj, ip, tbl, is_new = task_args
+                    mac = port_obj.get("mac_address", "")
+                    net_id = port_obj.get("network_id")
+                    p_id = port_obj.get("id")
+                    cidr, gw = self._obter_subnet(nome_conta, net_id)
+                    ok_config = self._configurar_iface_vm(ssh_prim, ip, mac, cidr, gw, tbl)
+                    if not ok_config:
+                        if is_new: self._desanexar_interface(nome_conta, server_id, p_id)
+                        return ip, p_id, tbl, False, is_new
+                    ok_egress = self._verificar_egresso(ssh_prim, ip)
+                    if not ok_egress:
+                        self._limpar_regras_vm(ssh_prim, ip, tbl)
+                        if is_new: self._desanexar_interface(nome_conta, server_id, p_id)
+                        return ip, p_id, tbl, False, is_new
+                    return ip, p_id, tbl, True, is_new
+                futures = [ex.submit(_run_task, t) for t in tasks]
+                for f in concurrent.futures.as_completed(futures):
+                    ip, p_id, tbl, ok, is_new = f.result()
+                    if ok:
+                        register_ip_safe(ip, p_id, "iface", tbl)
+                        ips_sucesso += 1
+                        dizer("  Aracloud: IP " + ip + " activo em " + nome_conta)
+                    else:
+                        if is_new:
+                            debug_log("Egresso falhou para " + ip + " em " + nome_conta)
+        GLOBAL["aracloud_contas"][nome_conta] = conta_estado
+        return ips_configurados + ips_sucesso, True
+
+    def obter_lista_workers(self):
+        workers = []
+        vistos = set()
+        contas_dkim = GLOBAL.get("contas", [])
+        dominios_dkim = list({c["domain"] for c in contas_dkim}) if contas_dkim else []
+        i = 0
+        for nome, estado in GLOBAL.get("aracloud_contas", {}).items():
+            prim = next((x["ip"] for x in estado.get("ips_ativos", []) if x.get("tipo") == "primario"), None)
+            ssh_prim = GLOBAL.get("aracloud_clients_ssh", {}).get(prim) if prim else None
+            if not ssh_prim:
+                continue
+            for item in estado.get("ips_ativos", []):
+                ip = item.get("ip")
+                if not ip or ip in vistos:
+                    continue
+                vistos.add(ip)
+                dominio = dominios_dkim[i % len(dominios_dkim)] if dominios_dkim else "fallback.local"
+                conta_dkim = next((c for c in contas_dkim if c["domain"] == dominio), None)
+                workers.append({
+                    "worker_id": "W" + str(i + 1).zfill(2),
+                    "ip": ip, "domain": dominio, "conta_dkim": conta_dkim,
+                    "ssh_client": ssh_prim, "ip_primario": prim, "conta_nome": nome,
+                    "idx": i,
+                })
+                i += 1
+        return workers
+
+    def rodar_ip(self, ip):
+        conta_nome, estado, item = self._localizar_ip(ip)
+        if not conta_nome or not item:
+            return None
+        tipo = item.get("tipo", "iface")
+        if tipo == "primario":
+            debug_log("rodar_ip: " + ip + " e IP primario (fixo) - nao rotativo")
+            return None
+        server_id = estado.get("server_id")
+        item_id = item.get("id")
+        tbl = item.get("tbl")
+        prim = next((x["ip"] for x in estado.get("ips_ativos", []) if x.get("tipo") == "primario"), None)
+        ssh_prim = GLOBAL.get("aracloud_clients_ssh", {}).get(prim) if prim else None
+        if ip in GLOBAL["aracloud_ips_ativos"]:
+            GLOBAL["aracloud_ips_ativos"].remove(ip)
+        GLOBAL["aracloud_clients_ssh"].pop(ip, None)
+        estado["ips_ativos"] = [x for x in estado.get("ips_ativos", []) if x.get("ip") != ip]
+        self._limpar_regras_vm(ssh_prim, ip, tbl)
+        if item_id:
+            self._desanexar_interface(conta_nome, server_id, item_id)
+        if estado.get("total_ips_unicos", 0) >= MAX_IPS_UNICOS_POR_DIA:
+            dizer("  " + conta_nome + ": nao e possivel rodar IP (limite diario " + str(MAX_IPS_UNICOS_POR_DIA) + ")")
+            return None
+        for cand in self._descobrir_redes_publicas(conta_nome, server_id):
+            port_novo = self._anexar_interface(conta_nome, server_id, cand["id"])
+            if not port_novo:
+                continue
+            ip_novo = self._esperar_port_com_ip(conta_nome, port_novo, 60)
+            if not ip_novo or not ip_publico_valido(ip_novo):
+                self._desanexar_interface(conta_nome, server_id, port_novo)
+                continue
+            port_info = None
+            try:
+                r = requests.get(self.network_urls[conta_nome] + "/v2.0/ports/" + str(port_novo),
+                                 headers={"X-Auth-Token": self.tokens[conta_nome]}, timeout=30, verify=False)
+                if r.status_code == 200:
+                    port_info = r.json().get("port", {})
+            except Exception:
+                pass
+            if not port_info:
+                self._desanexar_interface(conta_nome, server_id, port_novo)
+                continue
+            mac = port_info.get("mac_address", "")
+            cidr, gw = self._obter_subnet(conta_nome, cand["id"])
+            tbl_novo = 100 + int(estado.get("tbl_counter", 0))
+            estado["tbl_counter"] = int(estado.get("tbl_counter", 0)) + 1
+            if not self._configurar_iface_vm(ssh_prim, ip_novo, mac, cidr, gw, tbl_novo):
+                self._desanexar_interface(conta_nome, server_id, port_novo)
+                continue
+            if not self._verificar_egresso(ssh_prim, ip_novo):
+                self._limpar_regras_vm(ssh_prim, ip_novo, tbl_novo)
+                self._desanexar_interface(conta_nome, server_id, port_novo)
+                continue
+            self._registar_ip(estado, ip_novo, port_novo, "iface", ssh_prim, tbl_novo)
+            CHECKPOINT.salvar_aracloud(GLOBAL["aracloud_contas"], list(GLOBAL["aracloud_ips_usados_hoje"]), GLOBAL.get("aracloud_data_reset"))
+            dizer("  Aracloud: IP " + ip + " substituido por " + ip_novo + " em " + conta_nome)
+            GLOBAL["spf_sujo"] = True
+            return ip_novo
+        return None
+
+def abrir_canal_smtp_aracloud(ssh_client, mx_host, porta=25, timeout=None):
+    if ssh_client is None:
+        return None
+    if timeout is None:
+        timeout = SSH_TUNNEL_TIMEOUT
+    sem = obter_semaforo_transport(str(id(ssh_client)), limite=4)
+    if not sem.acquire(timeout=20):
+        with GLOBAL["stats_lock"]:
+            GLOBAL["hs_fail_channel"] = GLOBAL.get("hs_fail_channel", 0) + 1
+        return None
+    try:
+        transport = ssh_client.get_transport()
+        if transport is None or not transport.is_active():
+            sem.release()
+            return None
+        canal = transport.open_channel("direct-tcpip", (mx_host, porta), ("127.0.0.1", 0))
+        canal.settimeout(timeout)
+        try:
+            canal._vp_sem = sem
+        except Exception:
+            sem.release()
+            return canal
+        return canal
+    except Exception as e:
+        debug_log("abrir_canal_smtp_aracloud " + str(mx_host) + ": " + str(e)[:160])
+        sem.release()
+        return None
+
+def fechar_canal(canal):
+    if canal is None:
+        return
+    sem = getattr(canal, "_vp_sem", None)
+    try:
+        canal.close()
+    except Exception:
+        pass
+    if sem is not None:
+        try:
+            sem.release()
+        except Exception:
+            pass
+    try:
+        canal._vp_sem = None
+    except Exception:
+        pass
+
+class SSLChannelWrapper:
+    def __init__(self, channel, server_hostname, handshake_timeout=20):
+        self._channel = channel
+        ctx = criar_contexto_tls()
+        self._incoming = ssl.MemoryBIO()
+        self._outgoing = ssl.MemoryBIO()
+        self._sslobj = ctx.wrap_bio(self._incoming, self._outgoing, server_hostname=server_hostname)
+        self._handshake_timeout = handshake_timeout
+        self._fazer_handshake()
+
+    def _escoar_saida(self):
+        data = self._outgoing.read()
+        if data:
+            try:
+                self._channel.sendall(data)
+            except (OSError, EOFError):
+                return
+
+    def _alimentar_entrada(self, timeout):
+        self._channel.settimeout(timeout)
+        try:
+            data = self._channel.recv(65536)
+        except socket.timeout:
+            raise
+        if not data:
+            self._incoming.write_eof()
+        else:
+            self._incoming.write(data)
+
+    def _fazer_handshake(self):
+        fim = time.time() + self._handshake_timeout
+        while True:
+            try:
+                self._sslobj.do_handshake()
+                self._escoar_saida()
+                return
+            except ssl.SSLWantReadError:
+                self._escoar_saida()
+                restante = max(1.0, fim - time.time())
+                self._alimentar_entrada(restante)
+            except ssl.SSLWantWriteError:
+                self._escoar_saida()
+            except ssl.SSLError as e:
+                try:
+                    self._channel.close()
+                except Exception:
+                    pass
+                raise
+
+    def sendall(self, data):
+        self._sslobj.write(data)
+        self._escoar_saida()
+
+    def recv(self, n=65536):
+        while True:
+            try:
+                return self._sslobj.read(n)
+            except ssl.SSLWantReadError:
+                restante = self._channel.gettimeout() or 10
+                self._alimentar_entrada(restante)
+                self._escoar_saida()
+
+    def settimeout(self, t):
+        try:
+            self._channel.settimeout(t)
+        except Exception:
+            pass
+
+    def gettimeout(self):
+        try:
+            return self._channel.gettimeout()
+        except Exception:
+            return None
+
+    def close(self):
+        try:
+            self._sslobj.unwrap()
+        except Exception:
+            pass
+        try:
+            self._channel.close()
+        except Exception:
+            pass
+
+def _canal_suporta_tls(sock):
+    return True
+
+def _ler_banner_com_deadline(canal, timeout_total=20):
+    buf = b""
+    fim = time.time() + timeout_total
+    while time.time() < fim:
+        try:
+            canal.settimeout(max(1.0, fim - time.time()))
+            d = canal.recv(4096)
+        except socket.timeout:
+            if buf:
+                break
+            continue
+        except Exception:
+            break
+        if not d:
+            break
+        buf += d
+        if b"\r\n" in buf:
+            break
+    txt = buf.decode(errors="ignore").strip()
+    return txt if txt else None
+
+def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
+    ip = worker_ctx.get("ip") if worker_ctx else None
+    ssh_client = worker_ctx.get("ssh_client") if worker_ctx else None
+    ip_prim = worker_ctx.get("ip_primario") or ip
+    worker_id = worker_ctx.get("worker_id") if worker_ctx else "---"
+    if not ssh_client:
+        smtp_log_raw(worker_id, ip, provedor, "🛑 sem ssh_client - nao e possivel ligar")
+        with GLOBAL["stats_lock"]:
+            GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
+        return None, None, "sem_ssh"
+    canal = None
+    try:
+        smtp_log_raw(worker_id, ip, provedor, "    ARACLOUD " + str(ip) + " -> " + mx_host + ":25 (proxy vp2 bind)")
+        mgr = ARACLOUD_MGR_SINGLETON
+        canal = mgr._proxy_canal_smtp(ssh_client, mx_host, 25, ip, timeout) if mgr else None
+        if canal is not None:
+            banner = _ler_banner_com_deadline(canal, timeout_total=max(10, timeout))
+            smtp_log_raw(worker_id, ip, provedor, "    Banner: " + str(banner)[:90])
+            if banner and banner.startswith("220"):
+                return canal, banner, "aracloud"
+            fechar_canal(canal)
+            canal = None
+            with GLOBAL["stats_lock"]:
+                GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
+    except Exception as e:
+        smtp_log_raw(worker_id, ip, provedor, "    ERRO proxy " + str(ip) + ": " + str(e)[:110])
+        fechar_canal(canal)
+        canal = None
+    try:
+        smtp_log_raw(worker_id, ip, provedor, "    ↪ FALLBACK direct-tcpip (egresso=" + str(ip_prim) + ")")
+        canal = abrir_canal_smtp_aracloud(ssh_client, mx_host, 25, timeout)
+        if canal is None:
+            return None, None, "canal_falhou"
+        banner = _ler_banner_com_deadline(canal, timeout_total=max(10, timeout))
+        smtp_log_raw(worker_id, ip, provedor, "    Banner(fallback): " + str(banner)[:90])
+        if banner and banner.startswith("220"):
+            with GLOBAL["stats_lock"]:
+                GLOBAL["hs_fallback_direct"] = GLOBAL.get("hs_fallback_direct", 0) + 1
+            return canal, banner, "aracloud_direct"
+        fechar_canal(canal)
+        with GLOBAL["stats_lock"]:
+            GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
+        return None, None, "banner_invalido"
+    except socket.timeout:
+        smtp_log_raw(worker_id, ip, provedor, "    TIMEOUT em " + mx_host + " via " + str(ip))
+        fechar_canal(canal)
+        with GLOBAL["stats_lock"]:
+            GLOBAL["hs_fail_timeout"] = GLOBAL.get("hs_fail_timeout", 0) + 1
+        return None, None, "timeout"
+    except Exception as e:
+        smtp_log_raw(worker_id, ip, provedor, "    ERRO fallback " + str(ip) + ": " + str(e)[:110])
+        fechar_canal(canal)
+        with GLOBAL["stats_lock"]:
+            GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
+        return None, None, "erro"
+
+def obter_socket_para_mx(mx_list, provedor, worker_ctx):
+    if not mx_list:
+        return None, None, None
+    timeout = get_timeout(provedor)
+    for mx_host in mx_list:
+        if GLOBAL.get("emergency_stop"):
+            break
+        sock, banner, status = tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor)
+        if sock is not None:
+            return sock, mx_host, status
+    return None, None, None
+
+def ip_publico_valido(ip):
+    if not ip:
+        return False
+    ip_str = str(ip).strip()
+    if not re.match(r'^[\d.]+$', ip_str):
+        return False
+    try:
+        partes = [int(p) for p in ip_str.split(".")]
+    except Exception:
+        return False
+    if len(partes) != 4:
+        return False
+    for p in partes:
+        if p < 0 or p > 255:
+            return False
+    a, b = partes[0], partes[1]
+    if a in (0, 10, 127, 255):
+        return False
+    if a == 172 and 16 <= b <= 31:
+        return False
+    if a == 192 and b == 168:
+        return False
+    if a == 169 and b == 254:
+        return False
+    if a >= 224:
+        return False
+    if a == 100 and 64 <= b <= 127:
+        return False
+    if a == 198 and b in (18, 19):
+        return False
+    return True
+
+def token_para_dominio(domain):
+    with DOM_TOKEN_LOCK:
+        if domain in DOM_TOKEN:
+            return DOM_TOKEN[domain]
+    for tok in DESEC_TOKENS_VALIDOS:
+        if GLOBAL.get("emergency_stop"):
+            return None
+        try:
+            r = requests.get("https://desec.io/api/v1/domains/" + domain + "/", headers={"Authorization": "Token " + tok}, timeout=15)
+            if r.status_code == 200:
+                with DOM_TOKEN_LOCK:
+                    DOM_TOKEN[domain] = tok
+                return tok
+        except Exception:
+            continue
+    return None
+
+def desec_put_com_retry(url, headers, payload, domain, max_retries=5):
+    payload_preview = None
+    try:
+        if isinstance(payload, list) and payload:
+            for rrset in payload:
+                if rrset.get("type") == "TXT":
+                    payload_preview = json.dumps(rrset, indent=2)
+                    break
+        if not payload_preview:
+            payload_preview = json.dumps(payload[0], indent=2)
+    except Exception as e:
+        payload_preview = "erro ao serializar: " + str(e)
+    for tentativa in range(max_retries):
+        if GLOBAL.get("emergency_stop"):
+            return False, "STOP"
+        inicio_req = time.time()
+        agora = time.time()
+        tempo_desde_ultima = agora - GLOBAL.get("desec_last_request", 0)
+        if tempo_desde_ultima < DESEC_MIN_DELAY:
+            time.sleep(DESEC_MIN_DELAY - tempo_desde_ultima)
+        try:
+            with GLOBAL_DESEC_SEMAPHORE:
+                r = requests.put(url, headers=headers, json=payload, timeout=180)
+            duracao_ms = (time.time() - inicio_req) * 1000
+            GLOBAL["desec_last_request"] = time.time()
+            log_desec_request(domain=domain, url=url, method="PUT", status_code=r.status_code, response_body=r.text, headers=dict(r.headers), duration_ms=duracao_ms, attempt=tentativa + 1, payload_preview=payload_preview)
+            if r.status_code in (200, 201, 204):
+                return True, r.status_code
+            if r.status_code == 429:
+                try:
+                    wait_hdr = int(r.headers.get("Retry-After", DESEC_BACKOFF_BASE))
+                except Exception:
+                    wait_hdr = DESEC_BACKOFF_BASE
+                wait = max(wait_hdr, int(DESEC_BACKOFF_BASE * (DESEC_BACKOFF_MULTIPLIER ** tentativa)))
+                dizer("  Rate limit deSEC (tent " + str(tentativa + 1) + "). A esperar " + str(wait) + "s...")
+                time.sleep(wait + 1)
+                continue
+            if r.status_code in (500, 502, 503, 504):
+                time.sleep(5 * (tentativa + 1))
+                continue
+            if r.status_code == 400:
+                dizer("  Erro 400 deSEC: " + r.text[:200])
+                return False, "400: " + r.text[:200]
+            return False, str(r.status_code) + ": " + r.text[:150]
+        except Exception as e:
+            duracao_ms = (time.time() - inicio_req) * 1000
+            log_desec_request(domain=domain, url=url, method="PUT", status_code=-1, response_body=str(e), headers={}, duration_ms=duracao_ms, attempt=tentativa + 1, payload_preview=payload_preview)
+            if tentativa < max_retries - 1:
+                time.sleep(3 * (tentativa + 1))
+                continue
+            return False, "MAX_RETRIES"
+    return False, "MAX_RETRIES"
+
+def montar_spf_records(ips):
+    if not ips:
+        return ["v=spf1 ~all"]
+    spf_parts = ["v=spf1"]
+    for ip in ips:
+        spf_parts.append("ip4:" + str(ip))
+    spf_parts.append("~all")
+    full_spf = " ".join(spf_parts)
     return [full_spf]
 
 def montar_dkim_records(pub_key):
     pub = pub_key.replace('"', "").strip()
     if not pub.startswith("v=DKIM1"):
         pub = ("v=DKIM1; k=rsa; p=" + pub) if "p=" in pub else ("v=DKIM1; k=rsa; " + pub)
-    # deSEC faz chunking automático - enviamos a string completa
     return [pub]
 
 def obter_ips_para_spf():
     ips = set()
-    # CORREÇÃO BUG #5: setdefault evita criação repetida de lock e garante exclusão mútua
     lock = GLOBAL.setdefault("ips_lock", threading.Lock())
     with lock:
         for ip in GLOBAL.get("aracloud_ips_ativos", []):
@@ -2603,29 +3006,21 @@ def construir_rrsets_completos(contas_do_dominio, spf_records, ip_aracloud=None)
         pub = c.get("public_key_txt", "")
         if not pub:
             continue
-
         subname = base if base else ""
         mx_target = f"{base}.{domain}." if base else f"{domain}."
-
         rrsets.append({"subname": subname, "type": "TXT", "ttl": DESEC_TTL, "records": spf_records})
-
         dkim_records = montar_dkim_records(pub)
         if dkim_records:
             dkim_subname = f"{selector}._domainkey.{base}" if base else f"{selector}._domainkey"
             rrsets.append({"subname": dkim_subname, "type": "TXT", "ttl": DESEC_TTL, "records": dkim_records})
-
         dmarc_subname = f"_dmarc.{base}" if base else "_dmarc"
         rrsets.append({"subname": dmarc_subname, "type": "TXT", "ttl": DESEC_TTL, "records": [dmarc_record]})
-
         rrsets.append({"subname": subname, "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
-
         if subname:
             rrsets.append({"subname": "*." + subname, "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
         else:
             rrsets.append({"subname": "*", "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
-
         rrsets.append({"subname": subname, "type": "MX", "ttl": DESEC_TTL, "records": [f"10 {mx_target}"]})
-
     return rrsets
 
 def atualizar_dominio_completo(domain, contas_dom, spf_records, ip_aracloud=None):
@@ -2666,8 +3061,6 @@ def fase3_dns_completo(contas):
     por_dom = defaultdict(list)
     for c in contas:
         por_dom[c["domain"]].append(c)
-    # CORREÇÃO BUG #4: total_bases conta APENAS contas com public_key_txt
-    # (construir_rrsets_completos faz `if not pub: continue` e essas contas nunca geram rrsets)
     total_bases = sum(1 for v in por_dom.values() for c in v if c.get("public_key_txt"))
     sem_pub = sum(1 for v in por_dom.values() for c in v if not c.get("public_key_txt"))
     if sem_pub > 0:
@@ -2689,11 +3082,11 @@ def fase3_dns_completo(contas):
             dizer("     FALHOU (" + str(ok) + "/" + str(total) + " rrsets)")
         else:
             dizer("     OK (" + str(ok) + "/" + str(total) + " rrsets, " + str(bases_sucesso) + " bases)")
-        GLOBAL["dns_updated"] = ok_bases
-        time.sleep(2.0)
+    GLOBAL["dns_updated"] = ok_bases
+    time.sleep(2.0)
     GLOBAL["ultimo_refresh_spf"] = time.time()
     GLOBAL["spf_sujo"] = False
-    CHECKPOINT.salvar_desec(sorted(por_dom.keys()), hashlib.md5("".join(spf_records).encode()).hexdigest())
+    CHECKPOINT.salvar_desec(sorted(por_dom.keys()), hashlib.md5(" ".join(spf_records).encode()).hexdigest())
     dizer("  DNS: " + str(ok_bases) + "/" + str(total_bases) + " bases | dominios falhados: " + str(falhados))
     sucesso = ok_bases > 0 or total_bases == 0
     marcar_fase("FASE3_DNS", sucesso, str(ok_bases) + "/" + str(total_bases) + " bases")
@@ -2761,7 +3154,7 @@ def verificar_propagacao_amostra(contas, ip_ref=None):
         try:
             answers = res.resolve(fqdn, "TXT")
             for rdata in answers:
-                txt = b"".join(rdata.strings).decode(errors="ignore")
+                txt = b" ".join(rdata.strings).decode(errors="ignore")
                 if "v=spf1" in txt:
                     for ip in ips_spf[:8]:
                         if ("ip4:" + str(ip)) in txt:
@@ -2961,7 +3354,6 @@ def salvar_checkpoint_smtp():
                   "smtp_conexoes", "smtp_via_proxy", "smtp_via_colab", "smtp_4xx", "smtp_5xx",
                   "smtp_retries", "smtp_abandonados"]}
         CHECKPOINT.salvar_smtp_stats(stats)
-        # CORREÇÃO BUG #5: setdefault em vez de .get(default=Lock())
         lock_pp = GLOBAL.setdefault("por_provedor_lock", threading.Lock())
         with lock_pp:
             snap = dict(GLOBAL.get("por_provedor", {}))
@@ -2985,8 +3377,7 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
         ehlo_resp = recv_smtp(sock)
         dt = time.time() - t0
         ehlo_text = "\n".join(ehlo_resp) if ehlo_resp else ""
-        smtp_log_raw(worker_id, worker_ip, provedor, "  <- EHLO (" + "{:.1f}".format(dt) + "s): " + ehlo_text[:150])
-
+        smtp_log_raw(worker_id, worker_ip, provedor, "   <- EHLO (" + "{:.1f}".format(dt) + "s): " + ehlo_text[:150])
         if not ehlo_resp:
             if dt >= (SMTP_RECV_TIMEOUT - 2):
                 with GLOBAL["stats_lock"]:
@@ -2997,13 +3388,11 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
                     GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
                 smtp_log_raw(worker_id, worker_ip, provedor, "  🔌 EHLO: conexao fechada pelo servidor (" + "{:.1f}".format(dt) + "s)")
             return sock, False
-
         if not ehlo_resp[0].startswith("250"):
             with GLOBAL["stats_lock"]:
                 GLOBAL["hs_fail_reject"] = GLOBAL.get("hs_fail_reject", 0) + 1
             smtp_log_raw(worker_id, worker_ip, provedor, "  🛑 EHLO REJEITADO: " + ehlo_text[:120])
             return sock, False
-
         if "STARTTLS" in ehlo_text.upper() and _canal_suporta_tls(sock):
             smtp_log_raw(worker_id, worker_ip, provedor, "  🔐 Tentando STARTTLS...")
             sock.sendall(b"STARTTLS\r\n")
@@ -3037,13 +3426,11 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
                 with GLOBAL["stats_lock"]:
                     GLOBAL["hs_fail_reject"] = GLOBAL.get("hs_fail_reject", 0) + 1
                 return sock, False
-
     except Exception as e:
         smtp_log_raw(worker_id, worker_ip, provedor, "  💥 Handshake excecao: " + repr(e)[:140])
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return sock, False
-
     return sock, True
 
 def smoke_test_um_ip(worker_ctx):
@@ -3100,9 +3487,9 @@ def fase55_smoke_test(workers):
     GLOBAL["smoke_results"] = resultados
     for r in resultados:
         estado = "✅" if r["ok"] else "❌"
-        dizer("  " + estado + " " + r["worker"] + " " + r["ip"] + " — " + r["motivo"])
+        dizer("   " + estado + "  " + r["worker"] + "  " + r["ip"] + " — " + r["motivo"])
         for linha in r["transcript"]:
-            dizer("       " + linha[:110])
+            dizer("        " + linha[:110])
         smtp_log_raw(r["worker"], r["ip"], "SMOKE", json.dumps(r, ensure_ascii=False)[:600])
         time.sleep(0.5)
     n_ok = sum(1 for r in resultados if r["ok"])
@@ -3143,8 +3530,6 @@ def agregar_por_provedor(prov, res):
         atual = GLOBAL["por_provedor"].get(prov)
         if not isinstance(atual, dict):
             atual = {"provedor": prov}
-        # CORREÇÃO BUG #1: setdefault inicializa sem zerar (o original zerava e depois somava,
-        # fazendo com que o agregado ficasse IGUAL ao último res, não à soma acumulada)
         for c in campos:
             atual.setdefault(c, 0)
         for c in campos:
@@ -3231,7 +3616,6 @@ def enviar_para_provedor(task):
                     if email in GLOBAL["user_unknowns"]:
                         continue
                 janela.append(email)
-            # CORREÇÃO BUG #2: preservar attempts da fila de retry num mapa indexado por (prov,email)
             for retry_email, retry_prov, retry_attempts in RETRY_QUEUE.obter_prontos(max_items=200):
                 if retry_prov == prov and retry_email not in janela:
                     janela.append(retry_email)
@@ -3279,17 +3663,17 @@ def enviar_para_provedor(task):
                         bs = min(lr or rcpt_limit, len(fila), MAX_RCPT_POR_CONEXAO)
                         if bs <= 0:
                             bs = min(1, len(fila))
-                    batch = [fila.popleft() for _ in range(bs)]
+                        batch = [fila.popleft() for _ in range(bs)]
                     if not batch:
                         break
                     res["tentados"] += len(batch)
                     with GLOBAL["stats_lock"]:
                         GLOBAL["smtp_tentativas"] += len(batch)
                     try:
-                        sock.sendall(("MAIL FROM:<" + conta['sender_email'] + ">\r\n").encode())
-                        smtp_log_raw(worker_id, worker_ip, prov, "  -> MAIL FROM:<" + conta['sender_email'] + ">")
+                        sock.sendall(("MAIL FROM: <" + conta['sender_email'] + ">\r\n").encode())
+                        smtp_log_raw(worker_id, worker_ip, prov, "  -> MAIL FROM: <" + conta['sender_email'] + ">")
                         mr = recv_smtp(sock)
-                        smtp_log_raw(worker_id, worker_ip, prov, "  <- MAIL FROM: " + str(mr)[:140])
+                        smtp_log_raw(worker_id, worker_ip, prov, "   <- MAIL FROM: " + str(mr)[:140])
                         if not mr or not mr[0].startswith("250"):
                             if mr:
                                 try:
@@ -3331,11 +3715,11 @@ def enviar_para_provedor(task):
                             break
                         inicio_req = time.time()
                         try:
-                            sock.sendall(("RCPT TO:<" + em + ">\r\n").encode())
-                            smtp_log_raw(worker_id, worker_ip, prov, "  -> RCPT TO:<" + em + ">")
+                            sock.sendall(("RCPT TO: <" + em + ">\r\n").encode())
+                            smtp_log_raw(worker_id, worker_ip, prov, "  -> RCPT TO: <" + em + ">")
                             rr = recv_smtp(sock)
                             response_time = time.time() - inicio_req
-                            smtp_log_raw(worker_id, worker_ip, prov, "  <- RCPT: " + str(rr)[:140] + " (" + "{:.2f}".format(response_time) + "s)")
+                            smtp_log_raw(worker_id, worker_ip, prov, "   <- RCPT: " + str(rr)[:140] + " (" + "{:.2f}".format(response_time) + "s)")
                             if rr:
                                 smtp_code = 0
                                 try:
@@ -3344,7 +3728,6 @@ def enviar_para_provedor(task):
                                     pass
                                 smtp_message = " ".join(rr)
                                 registar_resposta_smtp(None, smtp_code, smtp_message, prov, em.split("@")[-1] if "@" in em else "", conta.get("sender_email", ""), worker_ip, conta.get("domain", ""), conta.get("base", ""), 1, response_time)
-                                # CORREÇÃO BUG #6: aceitar também 252 (VRFY não possível, mas aceita)
                                 if rr[0].startswith("250") or rr[0].startswith("251") or rr[0].startswith("252"):
                                     aceitos.append(em)
                                     RATE_CTRL.registar_sucesso(conta["identity_id"], prov)
@@ -3366,7 +3749,6 @@ def enviar_para_provedor(task):
                                             GLOBAL["smtp_4xx"] += 1
                                         too_many_detectado = True
                                         RATE_CTRL.registar_erro_temporario(conta["identity_id"], prov, smtp_code)
-                                        # CORREÇÃO BUG #2: incrementar attempts a partir do mapa
                                         with GLOBAL["stats_lock"]:
                                             prev_att = GLOBAL.setdefault("retry_attempts_map", {}).get((prov, em), 0)
                                         RETRY_QUEUE.adicionar(em, prov, attempts=prev_att + 1)
@@ -3375,7 +3757,6 @@ def enviar_para_provedor(task):
                                         with GLOBAL["stats_lock"]:
                                             GLOBAL["smtp_4xx"] += 1
                                         RATE_CTRL.registar_erro_temporario(conta["identity_id"], prov, smtp_code)
-                                        # CORREÇÃO BUG #2
                                         with GLOBAL["stats_lock"]:
                                             prev_att = GLOBAL.setdefault("retry_attempts_map", {}).get((prov, em), 0)
                                         RETRY_QUEUE.adicionar(em, prov, attempts=prev_att + 1)
@@ -3419,16 +3800,17 @@ def enviar_para_provedor(task):
                             rcpt_erro_fatal = True
                             break
                     if greylist_batch:
-                        # CORREÇÃO BUG #3: rastrear tentativas de greylist por (prov,email) e abandonar após MAX
                         for em_gl in greylist_batch:
                             with GLOBAL["stats_lock"]:
                                 prev_gl = GLOBAL.setdefault("greylist_attempts_map", {}).get((prov, em_gl), 0)
-                                new_tent = prev_gl + 1
-                                if new_tent > MAX_RETRY_ATTEMPTS:
+                            new_tent = prev_gl + 1
+                            if new_tent > MAX_RETRY_ATTEMPTS:
+                                with GLOBAL["stats_lock"]:
                                     GLOBAL["smtp_abandonados"] += 1
                                     GLOBAL["greylist_attempts_map"].pop((prov, em_gl), None)
-                                    smtp_log("ABANDONADO (greylist max " + str(new_tent) + "): " + em_gl + " para " + prov)
-                                    continue
+                                smtp_log("ABANDONADO (greylist max " + str(new_tent) + "): " + em_gl + " para " + prov)
+                                continue
+                            with GLOBAL["stats_lock"]:
                                 GLOBAL["greylist_attempts_map"][(prov, em_gl)] = new_tent
                             adicionar_greylist(prov, [em_gl], tentativa=new_tent)
                     if too_many_detectado:
@@ -3480,7 +3862,7 @@ def enviar_para_provedor(task):
                         sock.sendall(b"\r\n.\r\n")
                         smtp_log_raw(worker_id, worker_ip, prov, "  -> PAYLOAD (" + str(len(aceitos)) + " RCPTs, " + str(len(payload)) + " bytes)")
                         fr = recv_smtp(sock, timeout=30)
-                        smtp_log_raw(worker_id, worker_ip, prov, "  <- FINAL: " + str(fr)[:160])
+                        smtp_log_raw(worker_id, worker_ip, prov, "   <- FINAL: " + str(fr)[:160])
                         if fr and fr[0].startswith("250"):
                             res["aceites"] += len(aceitos)
                             res["via_aracloud"] += len(aceitos)
@@ -3493,10 +3875,9 @@ def enviar_para_provedor(task):
                                     GLOBAL["orcamento_por_ip"][worker_ip][prov] = GLOBAL["orcamento_por_ip"][worker_ip].get(prov, 0) + len(aceitos)
                             for em_aceite in aceitos:
                                 registrar_aceite(em_aceite, prov, conta.get("identity_id", ""), mx_host)
-                                # CORREÇÃO BUG #2/#3: limpar mapas de retry/greylist no aceite
-                                with GLOBAL["stats_lock"]:
-                                    GLOBAL.get("retry_attempts_map", {}).pop((prov, em_aceite), None)
-                                    GLOBAL.get("greylist_attempts_map", {}).pop((prov, em_aceite), None)
+                            with GLOBAL["stats_lock"]:
+                                GLOBAL.get("retry_attempts_map", {}).pop((prov, em_aceite), None)
+                                GLOBAL.get("greylist_attempts_map", {}).pop((prov, em_aceite), None)
                             talvez_salvar_checkpoint()
                         else:
                             res["rejeitados"] += len(aceitos)
@@ -3538,7 +3919,7 @@ def enviar_para_provedor(task):
         with GLOBAL["stats_lock"]:
             GLOBAL["provedores_concluidos_set"].add(prov)
             GLOBAL["provs_concluidos"] = len(GLOBAL["provedores_concluidos_set"])
-    smtp_log_raw(worker_id, worker_ip, prov, "=== FIM " + prov + ": +" + str(res['aceites']) + " aceites / " + str(res['tentados']) + " tentados (total prov: " + str(agregado.get('aceites', 0)) + ") ===")
+    smtp_log_raw(worker_id, worker_ip, prov, "=== FIM " + prov + ": + " + str(res['aceites']) + " aceites / " + str(res['tentados']) + " tentados (total prov: " + str(agregado.get('aceites', 0)) + ") ===")
     return res
 
 def worker_loop(worker_ctx, mxs, contas, html_base):
@@ -3590,7 +3971,7 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
         finally:
             libertar_provedor(prov)
         if ciclos_sem_envio > len(todos) * 2:
-            dizer("  " + worker_id + " (" + worker_ip + "): " + str(ciclos_sem_envio) + " ciclos sem envio — a pausar 60s")
+            dizer("   " + worker_id + " (" + worker_ip + "): " + str(ciclos_sem_envio) + " ciclos sem envio — a pausar 60s")
             time.sleep(60)
             ciclos_sem_envio = 0
         time.sleep(random.uniform(0.5, 2.0))
@@ -3652,7 +4033,7 @@ def fase_envio_massivo(mxs, contas, html_base):
         GLOBAL["status"] = "COMPLETED"
         CHECKPOINT.salvar_config(GLOBAL["exec_id"], GLOBAL.get("ip_colab"), status="COMPLETED")
         upload_all_checkpoints_to_hf()
-    marcar_fase("FASE6_ENVIO", True, str(GLOBAL['smtp_aceites']) + " aceites")
+        marcar_fase("FASE6_ENVIO", True, str(GLOBAL['smtp_aceites']) + " aceites")
 
 def monitor_ips_continuo():
     global ARACLOUD_MGR_SINGLETON
@@ -3668,13 +4049,13 @@ def monitor_ips_continuo():
                 continue
             with GLOBAL["orcamento_lock"]:
                 orc_ip = GLOBAL["orcamento_por_ip"].get(ip, {})
-                restantes = [p for p in PROVEDORES_USAVEIS if orc_ip.get(p, 0) < IP_BUDGET_POR_PROVEDOR]
-                if not restantes:
-                    dizer("[MONITOR-IP] IP " + ip + " esgotou 2000 envios em TODOS os provedores - a rodar")
-                    novo_ip = aracloud_mgr.rodar_ip(ip)
-                    if novo_ip:
-                        GLOBAL["spf_sujo"] = True
-                        dizer("[MONITOR-IP] IP " + ip + " substituido por " + novo_ip)
+            restantes = [p for p in PROVEDORES_USAVEIS if orc_ip.get(p, 0) < IP_BUDGET_POR_PROVEDOR]
+            if not restantes:
+                dizer("[MONITOR-IP] IP " + ip + " esgotou 2000 envios em TODOS os provedores - a rodar")
+                novo_ip = aracloud_mgr.rodar_ip(ip)
+                if novo_ip:
+                    GLOBAL["spf_sujo"] = True
+                    dizer("[MONITOR-IP] IP " + ip + " substituido por " + novo_ip)
         if GLOBAL.get("spf_sujo") or (time.time() - GLOBAL.get("ultimo_refresh_spf", 0) > 900):
             try:
                 refresh_spf_bulk("monitor-ips")
@@ -3704,12 +4085,12 @@ def enviar_email_unico(dest, assunto, html, conta):
                 ehlo = ehlo_host_valido(conta, mxh)
                 sock.sendall(("EHLO " + ehlo + "\r\n").encode())
                 recv_smtp(sock)
-                sock.sendall(("MAIL FROM:<" + conta['sender_email'] + ">\r\n").encode())
+                sock.sendall(("MAIL FROM: <" + conta['sender_email'] + ">\r\n").encode())
                 mr = recv_smtp(sock)
                 if not mr or not mr[0].startswith("250"):
                     fechar_canal(sock); sock = None
                     continue
-                sock.sendall(("RCPT TO:<" + dest + ">\r\n").encode())
+                sock.sendall(("RCPT TO: <" + dest + ">\r\n").encode())
                 rr = recv_smtp(sock)
                 if not rr or not rr[0].startswith("250"):
                     fechar_canal(sock); sock = None
@@ -3751,24 +4132,24 @@ def gerar_relatorio(rt):
         with GLOBAL["stats_lock"]:
             for chave in sorted(GLOBAL.get("fases", {}).keys()):
                 info = GLOBAL["fases"][chave]
-                linhas_fases += ("<tr><td>" + str(chave) + "</td><td>" + ("OK" if info.get("ok") else "FALHOU") + "</td><td>" + str(info.get("ts", "")) + "</td><td>" + str(info.get("detalhe", "")) + "</td></tr>")
+                linhas_fases += "<tr><td>" + str(chave) + "</td><td>" + ("OK" if info.get("ok") else "FALHOU") + "</td><td>" + str(info.get("ts", "")) + "</td><td>" + str(info.get("detalhe", "")) + "</td></tr>"
     except Exception:
         linhas_fases = "<tr><td colspan='4'>sem dados</td></tr>"
     linhas_prov = ""
     try:
         for p, r in sorted(rt['por_provedor'].items()):
             taxa = r.get('aceites', 0) / max(1, r.get('tentados', 0)) * 100
-            linhas_prov += ("<tr><td>" + str(p) + "</td><td class='ok'>" + "{:,}".format(r.get('aceites', 0)) + "</td><td>" + "{:,}".format(r.get('tentados', 0)) + "</td><td>" + "{:,}".format(r.get('rejeitados', 0)) + "</td><td>" + "{:,}".format(r.get('user_unknown', 0)) + "</td><td>" + "{:,}".format(r.get('erros', 0)) + "</td><td>" + "{:.1f}".format(taxa) + "%</td></tr>")
+            linhas_prov += "<tr><td>" + str(p) + "</td><td class='ok'>" + "{:,}".format(r.get('aceites', 0)) + "</td><td>" + "{:,}".format(r.get('tentados', 0)) + "</td><td>" + "{:,}".format(r.get('rejeitados', 0)) + "</td><td>" + "{:,}".format(r.get('user_unknown', 0)) + "</td><td>" + "{:,}".format(r.get('erros', 0)) + "</td><td>" + "{:.1f}".format(taxa) + "%</td></tr>"
     except Exception:
         linhas_prov = "<tr><td colspan='7'>sem dados</td></tr>"
     linhas_smoke = ""
     for r in GLOBAL.get("smoke_results", []):
-        linhas_smoke += ("<tr><td>" + str(r.get("worker")) + "</td><td>" + str(r.get("ip")) + "</td><td>" + ("OK" if r.get("ok") else "FALHOU") + "</td><td>" + str(r.get("motivo", ""))[:200] + "</td></tr>")
+        linhas_smoke += "<tr><td>" + str(r.get("worker")) + "</td><td>" + str(r.get("ip")) + "</td><td>" + ("OK" if r.get("ok") else "FALHOU") + "</td><td>" + str(r.get("motivo", ""))[:200] + "</td></tr>"
     if not linhas_smoke:
         linhas_smoke = "<tr><td colspan='4'>smoke test nao executado</td></tr>"
     html = """<html><head><meta charset="utf-8"><style>
 body{font-family:Arial;margin:20px;color:#222}h1{color:#2c5f2d}h2{color:#3a7d44}
-table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px;font-size:13px}
+table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px;font-size:13px} 
 th{background:#3a7d44;color:#fff;text-align:left}.ok{color:#2c5f2d;font-weight:bold}ul{line-height:1.7}
 </style></head><body>
 <h1>VERISCOPE V23.11 - SPF/DKIM string única + STARTTLS + Paralelismo FASE 2.5</h1>
@@ -3973,7 +4354,6 @@ def main():
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
         contas = carregar_contas()
-        # CORREÇÃO CRÍTICA: Gerar chaves DKIM dinamicamente para evitar uso de chaves desatualizadas do CSV
         contas = atualizar_chaves_dkim_dinamicamente(contas)
         html_base = carregar_template()
         carregar_mail_from_variations()
@@ -3989,7 +4369,7 @@ def main():
         baixar_unknowns_acumulado()
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
-        definir_fase("FASE 2.5 - Aracloud: auth + IP primario + redes Pub_ + proxy vp2")
+        definir_fase("FASE 2.5 - Aracloud: auth + IP primario + redes Pub + proxy vp2")
         aracloud_mgr = AracloudManager()
         ARACLOUD_MGR_SINGLETON = aracloud_mgr
         total_ips = aracloud_mgr.inicializar()
@@ -4010,12 +4390,12 @@ def main():
             marcar_fase("FASE55_SMOKE", False, "sem IPs Aracloud")
         else:
             aguardar_ips_aracloud(4, timeout_seg=ESPERA_POOL_ANTES_ENVIO)
-            if GLOBAL.get("emergency_stop"):
-                raise KeyboardInterrupt()
-            workers_para_smoke = aracloud_mgr.obter_lista_workers()
-            fase55_smoke_test(workers_para_smoke)
-            if GLOBAL.get("emergency_stop"):
-                raise KeyboardInterrupt()
+        if GLOBAL.get("emergency_stop"):
+            raise KeyboardInterrupt()
+        workers_para_smoke = aracloud_mgr.obter_lista_workers()
+        fase55_smoke_test(workers_para_smoke)
+        if GLOBAL.get("emergency_stop"):
+            raise KeyboardInterrupt()
         threading.Thread(target=monitor_ips_continuo, daemon=True).start()
         dizer("  Monitor de IPs Aracloud activado (rotação + SPF refresh)")
         fase_envio_massivo(mxs, contas, html_base)
