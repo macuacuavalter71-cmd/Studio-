@@ -5,13 +5,14 @@ PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DN
 CORREÇÕES CRÍTICAS V23.11-AUDIT-FULL:
 [1] IP PRIMÁRIO PURO: Removido proxy vp2 e IPs secundários.
 [2] 110 IDENTIDADES: 11 servidores x 10 identidades = 110 contas únicas.
-[3] BULK DNS: Domínio base único com subdomínios para evitar rate limit deSEC.
+[3] BULK DNS: Domínio base único com subdomínios (t0100, t0099...) do CSV para evitar rate limit deSEC.
 [4] LIMITE POR IDENTIDADE: 2000 emails por identidade.
 [5] BATCHES DE 11: Processa 11 identidades simultaneamente.
 [6] CHECKPOINT EXATO: Salva e recupera batch atual, emails enviados, offsets.
 [7] CORREÇÃO CRÍTICA deSEC: Strings TXT com aspas duplas embutidas (RFC compliant).
-[8] CORREÇÃO Dashboard: Contadores actualizados ao recuperar checkpoints.
-[9] CORREÇÃO user_unknowns: Download robusto com fallback.
+[8] CORREÇÃO CRÍTICA INFINITE LOOP: Workers terminam gracefulmente se a identidade já atingiu o limite,
+    evitando o ciclo infinito de "131 ciclos sem envio" que bloqueava a FASE 6.
+[9] CORREÇÃO Dashboard: Contadores actualizados ao recuperar checkpoints.
 [10] Flexibilidade de IPs: Funciona com qualquer número de IPs Aracloud (1 a N).
 """
 import os
@@ -300,6 +301,8 @@ def atualizar_chaves_dkim_dinamicamente(contas):
         pem, pub_txt = gerar_chave_dkim()
         conta["private_key_pem"] = pem
         conta["public_key_txt"] = pub_txt
+        if not conta.get("selector") or conta.get("selector") == "default":
+            conta["selector"] = "sel_" + conta.get("base", "default")
     dizer("  ✅ Chaves DKIM 1024-bit RSA geradas e aplicadas a " + str(len(contas)) + " contas")
     return contas
 
@@ -1217,7 +1220,6 @@ def descobrir_dominios_desec():
         else:
             best_domain = melhor_lista[0] if melhor_lista else None
             dizer("  ⚠️ Nenhum token com 120+ domínios. Usando o maior disponível: " + str(best_domain))
-            dizer("  ℹ️ O domínio " + str(best_domain) + " será usado como base para criar subdomínios únicos (id1, id2, ...)")
     else:
         dizer("  AVISO: nenhum domínio listado em nenhum token")
         
@@ -1249,6 +1251,8 @@ def carregar_contas():
     contas_all = []
     for r in rows:
         priv = (r.get("dkim_private_key_pem") or "").strip()
+        if "BEGIN" in priv and not priv.startswith("-----"):
+            priv = "-----" + priv
         if not priv.startswith("-----BEGIN "): continue
         contas_all.append({
             "identity_id": (r.get("identity_id") or "").strip(),
@@ -1528,10 +1532,7 @@ def processar_provedor_emails(args):
 def baixar_unknowns_acumulado():
     definir_fase("FASE 2D - Blacklist persistente de USER_UNKNOWN")
     dizer("A carregar blacklist de USER_UNKNOWN...")
-    
     unknowns = set()
-    
-    # Tentativa 1: Ficheiro local existente
     if os.path.exists(UNKNOWN_FILE_LOCAL):
         try:
             with open(UNKNOWN_FILE_LOCAL, "r", encoding="utf-8", errors="ignore") as f:
@@ -1542,7 +1543,6 @@ def baixar_unknowns_acumulado():
         except Exception as e:
             dizer("  AVISO: Erro ao ler ficheiro local: " + str(e)[:100])
     
-    # Tentativa 2: Download do HuggingFace (sobrepõe ou complementa)
     hf_downloaded = False
     try:
         local = download_hf_com_retry(HF_LOGS_REPO, "blacklists/user_unknowns_acumulado.csv", "dataset")
@@ -1550,7 +1550,6 @@ def baixar_unknowns_acumulado():
             shutil.copy(local, UNKNOWN_FILE_LOCAL)
             hf_downloaded = True
             dizer("  ✅ Ficheiro de blacklist descarregado do HuggingFace")
-            # Recarregar do ficheiro acabado de baixar
             try:
                 with open(UNKNOWN_FILE_LOCAL, "r", encoding="utf-8", errors="ignore") as f:
                     reader = csv.DictReader(f)
@@ -1560,7 +1559,6 @@ def baixar_unknowns_acumulado():
     except Exception as e:
         dizer("  ℹ️ Ficheiro user_unknowns ainda não existe no HuggingFace (normal na 1ª execução): " + str(e)[:100])
     
-    # Tentativa 3: Se ainda vazio, tentar results/user_unknowns_acumulado.csv
     if not unknowns and not hf_downloaded:
         try:
             local2 = hf_hub_download(repo_id=HF_LOGS_REPO, filename="results/user_unknowns_acumulado.csv", repo_type="dataset", token=HF_TOKEN, force_download=True)
@@ -2191,21 +2189,9 @@ def desec_put_com_retry(url, headers, payload, domain, max_retries=5):
     return False, "MAX_RETRIES"
 
 def envolver_em_aspas_desec(txt_string):
-    """
-    CORREÇÃO CRÍTICA: O deSEC exige que dados TXT sejam fornecidos com aspas duplas.
-    A API espera: records: ['"v=spf1 ip4:1.2.3.4 ~all"']
-    Não: records: ['v=spf1 ip4:1.2.3.4 ~all']
-    
-    Esta função garante que a string está correctamente envolvida em aspas duplas
-    para a API do deSEC, seguindo o RFC 7208 para SPF e RFC 6376 para DKIM.
-    """
-    if not txt_string:
-        return '""'
+    if not txt_string: return '""'
     s = str(txt_string).strip()
-    # Remover aspas existentes para evitar dupla-aspas
-    if s.startswith('"') and s.endswith('"'):
-        s = s[1:-1]
-    # Escapar aspas internas
+    if s.startswith('"') and s.endswith('"'): s = s[1:-1]
     s = s.replace('\\', '\\\\').replace('"', '\\"')
     return '"' + s + '"'
 
@@ -2215,14 +2201,12 @@ def montar_spf_records(ips):
     for ip in ips: spf_parts.append("ip4:" + str(ip))
     spf_parts.append("~all")
     full_spf = " ".join(spf_parts)
-    # CORREÇÃO CRÍTICA: Envolver em aspas para o deSEC
     return [envolver_em_aspas_desec(full_spf)]
 
 def montar_dkim_records(pub_key):
     pub = pub_key.replace('"', "").strip()
     if not pub.startswith("v=DKIM1"):
         pub = ("v=DKIM1; k=rsa; p=" + pub) if "p=" in pub else ("v=DKIM1; k=rsa; " + pub)
-    # CORREÇÃO CRÍTICA: Envolver em aspas para o deSEC
     return [envolver_em_aspas_desec(pub)]
 
 def obter_ips_para_spf():
@@ -2234,12 +2218,7 @@ def obter_ips_para_spf():
     return [i for i in ips if i][:MAX_SPF_IPS]
 
 def construir_rrsets_completos(contas_do_dominio, spf_records, ip_aracloud=None):
-    """
-    Constrói todos os rrsets para as contas do domínio.
-    CORREÇÃO CRÍTICA: Todos os registos TXT estão agora com aspas duplas embutidas.
-    """
     rrsets = []
-    # CORREÇÃO: DMARC também precisa de aspas
     dmarc_record = envolver_em_aspas_desec("v=DMARC1; p=none; sp=none;")
     ip_alvo = ip_aracloud or (obter_ips_para_spf() or ["127.0.0.1"])[0]
     
@@ -2252,27 +2231,21 @@ def construir_rrsets_completos(contas_do_dominio, spf_records, ip_aracloud=None)
         subname = base if base else ""
         mx_target = (base + "." + domain + ".") if base else (domain + ".")
         
-        # SPF (TXT com aspas)
         rrsets.append({"subname": subname, "type": "TXT", "ttl": DESEC_TTL, "records": spf_records})
         
-        # DKIM (TXT com aspas)
         dkim_records = montar_dkim_records(pub)
         if dkim_records:
             dkim_subname = (selector + "._domainkey." + base) if base else (selector + "._domainkey")
             rrsets.append({"subname": dkim_subname, "type": "TXT", "ttl": DESEC_TTL, "records": dkim_records})
             
-        # DMARC (TXT com aspas)
         dmarc_subname = ("_dmarc." + base) if base else "_dmarc"
         rrsets.append({"subname": dmarc_subname, "type": "TXT", "ttl": DESEC_TTL, "records": [dmarc_record]})
         
-        # A record (não precisa aspas - é tipo A, não TXT)
         rrsets.append({"subname": subname, "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
         
-        # Wildcard A record
         if subname: rrsets.append({"subname": "*." + subname, "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
         else: rrsets.append({"subname": "*", "type": "A", "ttl": DESEC_TTL, "records": [ip_alvo]})
         
-        # MX record (não precisa aspas - tipo MX)
         rrsets.append({"subname": subname, "type": "MX", "ttl": DESEC_TTL, "records": ["10 " + mx_target]})
     
     return rrsets
@@ -2317,14 +2290,9 @@ def fase3_dns_completo(contas):
     spf_records = montar_spf_records(ips_spf)
     dizer("  SPF com " + str(len(ips_spf)) + " IPs Aracloud (string com aspas para deSEC)")
     
-    # Re-mapear todas as contas para o domínio base com subdomínios únicos
     por_dom = defaultdict(list)
-    for idx, c in enumerate(contas):
-        c["domain"] = best_domain
-        c["base"] = "id" + str(idx + 1)
-        if not c.get("selector") or c.get("selector") == "default":
-            c["selector"] = "s" + str(idx + 1)
-        c["sender_email"] = "mail@" + c['base'] + "." + best_domain
+    for c in contas:
+        if not c.get("domain") or not c.get("base"): continue
         por_dom[c["domain"]].append(c)
         
     total_bases = sum(1 for v in por_dom.values() for c in v if c.get("public_key_txt"))
@@ -3074,19 +3042,24 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
     
     conta_dkim = worker_ctx.get("conta_dkim")
     if not conta_dkim:
-        smtp_log_raw(worker_id, worker_ip, "---", "WORKER SEM IDENTIDADE ATRIBUÍDA - A TERMINAR")
+        smtp_log_raw(worker_id, worker_ip, "-", "WORKER SEM IDENTIDADE ATRIBUÍDA - A TERMINAR")
+        return
+        
+    identity_id = conta_dkim.get("identity_id")
+    sent_identity = GLOBAL["emails_sent_per_identity"].get(identity_id, 0)
+    if sent_identity >= MAX_EMAILS_POR_IDENTIDADE:
+        smtp_log_raw(worker_id, worker_ip, "-", "IDENTIDADE " + identity_id + " JÁ ESGOTADA (" + str(sent_identity) + "/" + str(MAX_EMAILS_POR_IDENTIDADE) + ") - A TERMINAR")
         return
         
     contas_pool = [conta_dkim]
     
-    smtp_log_raw(worker_id, worker_ip, "---", "WORKER INICIADO (Identidade " + conta_dkim.get("identity_id", "?") + ")")
+    smtp_log_raw(worker_id, worker_ip, "-", "WORKER INICIADO (Identidade " + identity_id + ")")
     
     while providers_queue and not GLOBAL.get("emergency_stop"):
         if check_stop_file(): break
         prov = providers_queue.popleft()
         if prov not in mxs or not mxs[prov]: continue
         
-        identity_id = conta_dkim.get("identity_id")
         if GLOBAL["emails_sent_per_identity"].get(identity_id, 0) >= MAX_EMAILS_POR_IDENTIDADE:
             smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE " + identity_id + " ATINGIU LIMITE GLOBAL - WORKER A TERMINAR")
             break
@@ -3133,7 +3106,7 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
             ciclos_sem_envio = 0
         time.sleep(random.uniform(0.5, 2.0))
         
-    smtp_log_raw(worker_id, worker_ip, "---", "WORKER TERMINADO")
+    smtp_log_raw(worker_id, worker_ip, "-", "WORKER TERMINADO")
     with GLOBAL["workers_lock"]:
         GLOBAL["workers_ativos"] = max(0, GLOBAL.get("workers_ativos", 0) - 1)
 
@@ -3160,7 +3133,6 @@ def fase_envio_massivo(mxs, contas, html_base):
     num_ips = len(workers_config)
     dizer("  IPs Aracloud disponíveis: " + str(num_ips))
     
-    # CORREÇÃO: Criar batches baseados no número real de IPs disponíveis
     batch_size = num_ips
     batches = [contas[i:i+batch_size] for i in range(0, len(contas), batch_size)]
     start_batch = GLOBAL.get("current_batch", 0)
@@ -3180,29 +3152,40 @@ def fase_envio_massivo(mxs, contas, html_base):
         if GLOBAL.get("emergency_stop"): break
         
         batch_contas = batches[batch_idx]
-        GLOBAL["current_batch"] = batch_idx
-        dizer(">>> INICIANDO BATCH " + str(batch_idx + 1) + "/" + str(len(batches)) + " (Identidades " + str(batch_idx*batch_size + 1) + " a " + str(batch_idx*batch_size + len(batch_contas)) + ")")
         
-        # Atribuir identidades aos workers (1 identidade por IP)
-        for i, wc in enumerate(workers_config):
-            if i < len(batch_contas):
-                wc["conta_dkim"] = batch_contas[i]
-            else:
-                wc["conta_dkim"] = batch_contas[0] if batch_contas else None
+        active_contas = []
+        for c in batch_contas:
+            sent = GLOBAL["emails_sent_per_identity"].get(c["identity_id"], 0)
+            if sent < MAX_EMAILS_POR_IDENTIDADE:
+                active_contas.append(c)
+                
+        if not active_contas:
+            dizer("  >>> BATCH " + str(batch_idx + 1) + "/" + str(len(batches)) + " TOTALMENTE ESGOTADO. A saltar...")
+            GLOBAL["current_batch"] = batch_idx + 1
+            continue
             
-        GLOBAL["workers_ativos"] = len(workers_config)
+        GLOBAL["current_batch"] = batch_idx
+        dizer(">>> INICIANDO BATCH " + str(batch_idx + 1) + "/" + str(len(batches)) + " (" + str(len(active_contas)) + " identidades ativas)")
+        
+        workers_to_run = []
+        for i, wc in enumerate(workers_config):
+            if i < len(active_contas):
+                wc["conta_dkim"] = active_contas[i]
+                workers_to_run.append(wc)
+            else:
+                wc["conta_dkim"] = None
+                
+        GLOBAL["workers_ativos"] = len(workers_to_run)
         threads = []
         
-        for wc in workers_config:
+        for wc in workers_to_run:
             conta_dkim = wc.get("conta_dkim")
-            if not conta_dkim:
-                dizer("  AVISO: Worker " + wc.get("worker_id", "?") + " sem conta DKIM - a saltar")
-                continue
+            if not conta_dkim: continue
             t = threading.Thread(target=worker_loop, args=(wc, mxs, contas, html_base), daemon=True, name="worker-" + wc.get("worker_id", "w"))
             threads.append(t)
             t.start()
             
-            conta_id = conta_dkim.get("identity_id", "?") if isinstance(conta_dkim, dict) else "?"
+            conta_id = conta_dkim.get("identity_id", "?")
             dizer("  Worker " + wc.get("worker_id") + " iniciado (IP " + wc.get("ip") + " -> Identidade " + conta_id + ")")
             
         try:
@@ -3375,7 +3358,6 @@ def main():
             try: GLOBAL["start_time"] = datetime.fromisoformat(config["start_time"]).timestamp()
             except Exception: pass
             
-        # CORREÇÃO CRÍTICA: Recuperar estado exato de envios por identidade e batch atual
         GLOBAL["emails_sent_per_identity"] = config.get("emails_sent_per_identity", {})
         GLOBAL["current_batch"] = config.get("current_batch", 0)
         dizer("[RECUPERACAO] Batch atual: " + str(GLOBAL["current_batch"]) + " | Identidades com envios: " + str(len(GLOBAL["emails_sent_per_identity"])))
@@ -3442,7 +3424,6 @@ def main():
         if offsets_cp:
             GLOBAL["offsets_por_provedor"] = offsets_cp
             
-        # CORREÇÃO CRÍTICA: Recuperar contadores do dashboard a partir dos ficheiros CSV
         if os.path.exists(SAIDA_ACEITES):
             try:
                 with open(SAIDA_ACEITES, "r", encoding="utf-8", errors="ignore") as f:
@@ -3550,7 +3531,6 @@ def main():
         verificar_propagacao_amostra(contas)
         if GLOBAL.get("emergency_stop"): raise KeyboardInterrupt()
         
-        # Determinar mínimo dinâmico baseado nos IPs disponíveis
         num_ips_ativos = len(GLOBAL.get("aracloud_ips_ativos", []))
         minimo_ips = min(4, num_ips_ativos) if num_ips_ativos > 0 else 1
         
