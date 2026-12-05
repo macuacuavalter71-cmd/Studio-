@@ -2,13 +2,13 @@
 """
 VERISCOPE V23.11 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DNS
-CORREÇÕES CRÍTICAS V23.11-FINAL:
+CORREÇÕES CRÍTICAS V23.11-FINAL-FIX:
 [1] limpar_logs_antigos NÃO apaga .txt em modo recuperação
-[2] FASE2C verifica existência REAL de ficheiros no disco
-[3] Resolução DNS local antes de SSH (evita 'Temporary failure in name resolution')
-[4] Pre-flight check na FASE 6 verifica ficheiros antes de iniciar
-[5] Logging detalhado quando ficheiros faltam
-[6] Marcação correta da FASE2C baseada em ficheiros criados
+[2] FASE 2C verifica existência REAL de ficheiros no disco
+[3] main() verifica fase_ja_completa COM validação de ficheiros
+[4] Resolução DNS local antes de SSH (evita 'Temporary failure in name resolution')
+[5] Pre-flight check na FASE 6 verifica ficheiros antes de iniciar
+[6] Se ficheiros não existem, força re-download independente do checkpoint
 """
 import os
 import sys
@@ -265,15 +265,11 @@ FASES_OBRIGATORIAS_ANTES_ENVIO = [
     "FASE25_ARACLOUD", "FASE3_DNS"
 ]
 
-# =============================================================================
-# CACHE DE RESOLUÇÃO DNS LOCAL (CORREÇÃO CRÍTICA)
-# =============================================================================
 _HOSTNAME_IP_CACHE = {}
 _HOSTNAME_IP_CACHE_LOCK = threading.Lock()
 _HOSTNAME_CACHE_TTL = 300
 
 def resolver_hostname_para_ip(hostname):
-    """Resolve hostname para IP LOCALMENTE antes de passar ao canal SSH."""
     if not hostname:
         return None
     try:
@@ -765,14 +761,10 @@ def adaptar_batch_size(provedor, resultado):
 # CORREÇÃO CRÍTICA: limpar_logs_antigos NÃO APAGA .txt em modo recuperação
 # =============================================================================
 def limpar_logs_antigos(preservar_checkpoints=True, preservar_saida=False):
-    """Limpa logs antigos, mas PRESERVA ficheiros .txt de emails em modo recuperação."""
     if os.path.exists(LOG_DIR):
         shutil.rmtree(LOG_DIR, ignore_errors=True)
     os.makedirs(LOG_DIR, exist_ok=True)
-    
-    # CORREÇÃO CRÍTICA: Em modo recuperação, NÃO apagar ficheiros .txt de emails
     if not preservar_checkpoints:
-        # Só apagar .txt se NÃO estiver em modo recuperação
         if os.path.exists(DIR_EMAILS):
             for f in glob.glob(os.path.join(DIR_EMAILS, "*.txt")):
                 try:
@@ -780,10 +772,8 @@ def limpar_logs_antigos(preservar_checkpoints=True, preservar_saida=False):
                 except Exception:
                     pass
     else:
-        # Em modo recuperação, apenas garantir que o diretório existe
         os.makedirs(DIR_EMAILS, exist_ok=True)
         dizer("  [PRESERVAÇÃO] Ficheiros .txt de emails preservados (modo recuperação)")
-    
     os.makedirs(DIR_AUDIT, exist_ok=True)
     os.makedirs(DIR_PROXIES, exist_ok=True)
     os.makedirs(DIR_ARACLOUD, exist_ok=True)
@@ -1638,7 +1628,9 @@ def baixar_todos_emails_paralelo(provedores):
     
     if not itens_args:
         dizer("  Nenhum provedor precisa de processamento.")
-        marcar_fase("FASE2C_DOWNLOAD", True, "todos já no disco")
+        # CORREÇÃO: Marcar fase como OK mesmo sem itens para processar
+        ficheiros_ok = sum(1 for p in provedores if os.path.exists(os.path.join(DIR_EMAILS, p + ".txt")) and os.path.getsize(os.path.join(DIR_EMAILS, p + ".txt")) > 0)
+        marcar_fase("FASE2C_DOWNLOAD", ficheiros_ok > 0, str(ficheiros_ok) + "/" + str(len(provedores)) + " ficheiros")
         return
     
     if GLOBAL.get("emergency_stop"):
@@ -1667,8 +1659,8 @@ def baixar_todos_emails_paralelo(provedores):
     dizer("  Parquets processados: " + str(GLOBAL['pq_downloaded']) + "/" + str(GLOBAL['pq_total']) + " | falhas: " + str(GLOBAL['pq_falhados']))
     dizer("  Ficheiros .txt criados: " + str(ficheiros_ok) + "/" + str(len(provedores)))
     
-    # CORREÇÃO: Marcar fase como completa baseada em ficheiros criados
-    todos_ok = ficheiros_ok >= len(provedores) * 0.95  # 95% é suficiente
+    # CORREÇÃO: Marcar fase como completa baseada em ficheiros criados (80% threshold)
+    todos_ok = ficheiros_ok >= len(provedores) * 0.8
     marcar_fase("FASE2C_DOWNLOAD", todos_ok and GLOBAL['emails_read'] > 0, 
                 str(ficheiros_ok) + "/" + str(len(provedores)) + " ficheiros")
 
@@ -2297,7 +2289,6 @@ class AracloudManager:
             return None
         if timeout is None:
             timeout = SSH_TUNNEL_TIMEOUT
-        # CORREÇÃO: Resolver hostname para IP localmente
         mx_ip = resolver_hostname_para_ip(mx_host)
         if mx_ip is None:
             debug_log("abrir_canal_smtp_aracloud: DNS local falhou para " + mx_host)
@@ -2471,9 +2462,6 @@ def _ler_banner_com_deadline(canal, timeout_total=20):
     txt = buf.decode(errors="ignore").strip()
     return txt if txt else None
 
-# =============================================================================
-# CORREÇÃO CRÍTICA: tentar_conexao_via_aracloud resolve hostname localmente
-# =============================================================================
 def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip = worker_ctx.get("ip") if worker_ctx else None
     ssh_client = worker_ctx.get("ssh_client") if worker_ctx else None
@@ -2483,7 +2471,6 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return None, None, "sem_ssh"
-    # CORREÇÃO: Resolver hostname para IP LOCALMENTE antes de abrir canal SSH
     mx_ip = resolver_hostname_para_ip(mx_host)
     if mx_ip is None:
         smtp_log_raw(worker_id, ip, provedor, "    DNS LOCAL FALHOU para " + mx_host)
@@ -2777,7 +2764,7 @@ def refresh_spf_bulk(motivo=""):
     if not ips_spf:
         return
     spf_records = montar_spf_records(ips_spf)
-    dizer("  Refresh SPF-ONLY bulk (" + motivo + ") com " + str(len(ips_spf)) + " IPs (com aspas)")
+    dizer("  Refresh SPF-ONLY bulk (" + str(motivo) + ") com " + str(len(ips_spf)) + " IPs (com aspas)")
     por_dom = defaultdict(list)
     for c in GLOBAL.get("contas", []):
         por_dom[c["domain"]].append(c)
@@ -3154,9 +3141,6 @@ def agregar_por_provedor(prov, res):
         GLOBAL["por_provedor"][prov] = atual
     return dict(atual)
 
-# =============================================================================
-# CORREÇÃO: enviar_para_provedor com logging detalhado
-# =============================================================================
 def enviar_para_provedor(task):
     if len(task) == 5:
         prov, mx_list, contas_pool, html_base, worker_ctx = task
@@ -3167,18 +3151,9 @@ def enviar_para_provedor(task):
     worker_ip = worker_ctx.get("ip", "---") if worker_ctx else "---"
     path = os.path.join(DIR_EMAILS, prov + ".txt")
     res = {"provedor": prov, "aceites": 0, "tentados": 0, "rejeitados": 0, "erros": 0, "user_unknown": 0, "via_aracloud": 0, "smtp_4xx": 0, "smtp_5xx": 0, "smtp_retries": 0, "concluido": False}
-    
-    # CORREÇÃO: Logging detalhado quando ficheiro falta
-    if not os.path.exists(path):
-        smtp_log_raw(worker_id, worker_ip, prov, "⚠️ FICHEIRO NÃO EXISTE: " + path)
+    if not os.path.exists(path) or os.path.getsize(path) == 0 or not contas_pool:
+        smtp_log_raw(worker_id, worker_ip, prov, "⚠️ FICHEIRO NÃO EXISTE OU VAZIO: " + path)
         return res
-    if os.path.getsize(path) == 0:
-        smtp_log_raw(worker_id, worker_ip, prov, "⚠️ FICHEIRO VAZIO: " + path)
-        return res
-    if not contas_pool:
-        smtp_log_raw(worker_id, worker_ip, prov, "⚠️ SEM CONTAS NO POOL")
-        return res
-    
     if worker_ctx:
         with GLOBAL["orcamento_lock"]:
             orc_ip = GLOBAL["orcamento_por_ip"].get(worker_ip, {})
@@ -3663,9 +3638,6 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
         with GLOBAL["workers_lock"]:
             GLOBAL["workers_ativos"] = max(0, GLOBAL.get("workers_ativos", 0) - 1)
 
-# =============================================================================
-# CORREÇÃO CRÍTICA: fase_envio_massivo com pre-flight check
-# =============================================================================
 def fase_envio_massivo(mxs, contas, html_base):
     global ARACLOUD_MGR_SINGLETON
     definir_fase("FASE 6 - Envio massivo PARALELO HIERÁRQUICO (IPs Primários | Batches de 11 Identidades)")
@@ -3693,7 +3665,6 @@ def fase_envio_massivo(mxs, contas, html_base):
         dizer("  ⚠️ ERRO CRÍTICO: NENHUM ficheiro de email encontrado em " + DIR_EMAILS)
         dizer("  ⚠️ A forçar re-download dos emails...")
         baixar_todos_emails_paralelo(sorted(mxs.keys()))
-        # Verificar novamente
         ficheiros_ok = sum(1 for p in mxs.keys() if os.path.exists(os.path.join(DIR_EMAILS, p + ".txt")) and os.path.getsize(os.path.join(DIR_EMAILS, p + ".txt")) > 0)
         dizer("  [PRE-FLIGHT APÓS RE-DOWNLOAD] Ficheiros OK: " + str(ficheiros_ok))
         if ficheiros_ok == 0:
@@ -3923,6 +3894,22 @@ def baixar_ficheiros_campanha():
     except Exception as e:
         dizer("  AVISO: Falha ao baixar " + MAIL_FROM_FILE_LOCAL + ": " + str(e)[:100])
 
+# =============================================================================
+# CORREÇÃO CRÍTICA NO MAIN: Verificar existência de ficheiros antes de pular fases
+# =============================================================================
+def verificar_fase2c_completa(provedores_esperados):
+    """Verifica se a FASE 2C está realmente completa (checkpoint + ficheiros no disco)"""
+    if not fase_ja_completa("FASE2C_DOWNLOAD"):
+        return False
+    # Verificar se os ficheiros .txt realmente existem
+    ficheiros_ok = 0
+    for p in provedores_esperados:
+        path = os.path.join(DIR_EMAILS, p + ".txt")
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            ficheiros_ok += 1
+    threshold = len(provedores_esperados) * 0.8
+    return ficheiros_ok >= threshold
+
 def main():
     global DESEC_TOKENS_VALIDOS, LOG_FILE, SMTP_LOG, DEBUG_LOG, ARACLOUD_MGR_SINGLETON
     diagnostico_ambiente_hf()
@@ -4036,7 +4023,7 @@ def main():
                                 GLOBAL["aceites_emails"].add(row["email"].lower().strip())
                 with GLOBAL["aceites_lock"]:
                     n_ac = len(GLOBAL["aceites_emails"])
-                dizer("[RECUPERACAO] Aceites anteriores: " + "{:,}".format(n_ac))
+                dizer("[RECUPERACAO] Aceites anteriores (dashboard actualizado): " + "{:,}".format(n_ac))
             except Exception as e:
                 debug_log("recuperar aceites: " + str(e))
         if os.path.exists(UNKNOWN_FILE_LOCAL):
@@ -4052,7 +4039,6 @@ def main():
                 dizer("[RECUPERACAO] USER_UNKNOWNs anteriores: " + "{:,}".format(n_uk))
             except Exception as e:
                 debug_log("recuperar unknowns: " + str(e))
-        # CORREÇÃO: preservar ficheiros de email em modo recuperação
         limpar_logs_antigos(preservar_checkpoints=True, preservar_saida=True)
     else:
         limpar_logs_antigos(preservar_checkpoints=False, preservar_saida=False)
@@ -4112,7 +4098,14 @@ def main():
         mxs = resolver_mxs_paralelo(provedores)
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
-        baixar_todos_emails_paralelo(sorted(mxs.keys()))
+        
+        # CORREÇÃO CRÍTICA: Verificar se FASE 2C está realmente completa antes de pular
+        if verificar_fase2c_completa(sorted(mxs.keys())):
+            dizer("  FASE 2C já concluída (checkpoint + ficheiros no disco OK) - a saltar")
+        else:
+            dizer("  FASE 2C NÃO completa - a executar download...")
+            baixar_todos_emails_paralelo(sorted(mxs.keys()))
+        
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
         baixar_unknowns_acumulado()
