@@ -5,6 +5,13 @@ on:
   schedule:
     - cron: '0 */6 * * *'
 
+# 🔒 GARANTE APENAS 1 RUN POR VEZ
+# Se já existir uma run ativa, as novas ficam em fila (queued) até a anterior terminar.
+# Não cancela a execução em curso.
+concurrency:
+  group: veriscope-single-run
+  cancel-in-progress: false
+
 jobs:
   enviar:
     runs-on: ubuntu-latest
@@ -103,3 +110,40 @@ jobs:
       - name: Desligar VM do Colab
         if: always()
         run: colab --auth oauth2 stop -s veriscope-job || true
+
+      # 🔄 NOVO STEP: AUTO-RESTART - Dispara a próxima run ao terminar
+      - name: 🔄 Trigger next run (auto-restart)
+        if: always()
+        env:
+          # IMPORTANTE: usar um PAT pessoal (não o GITHUB_TOKEN padrão)
+          # O GITHUB_TOKEN padrão NÃO dispara novos workflows (anti-loop)
+          TRIGGER_PAT: ${{ secrets.TRIGGER_PAT }}
+        run: |
+          echo "=== Run terminada. A preparar próxima execução... ==="
+          echo "Repositório: ${{ github.repository }}"
+          echo "Run ID atual: ${{ github.run_id }}"
+          
+          # Aguarda 30s para dar tempo de libertar recursos
+          sleep 30
+          
+          if [ -z "$TRIGGER_PAT" ]; then
+            echo "⚠️ TRIGGER_PAT não configurado - skip auto-restart"
+            echo "Adiciona o secret 'TRIGGER_PAT' no repositório (PAT pessoal com permissão 'repo' + 'workflow')"
+            exit 0
+          fi
+          
+          echo "🚀 A disparar próxima run via workflow_dispatch..."
+          HTTP_CODE=$(curl -s -o /tmp/resp.txt -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: token $TRIGGER_PAT" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/$(basename ${{ github.workflow }}.yml)/dispatches" \
+            -d '{"ref":"main"}')
+          
+          echo "HTTP Status: $HTTP_CODE"
+          if [ "$HTTP_CODE" = "204" ] || [ "$HTTP_CODE" = "200" ]; then
+            echo "✅ Próxima run disparada com sucesso!"
+          else
+            echo "❌ Falha ao disparar próxima run:"
+            cat /tmp/resp.txt
+          fi
