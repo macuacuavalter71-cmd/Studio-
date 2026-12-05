@@ -2,17 +2,14 @@
 """
 VERISCOPE V23.11 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DNS
-CORREÇÕES CRÍTICAS V23.11-FINAL-FIX:
+CORREÇÕES CRÍTICAS V23.11-FINAL-FIX + SSH POOL:
 [1] limpar_logs_antigos NÃO apaga .txt em modo recuperação
-[2] FASE 2C verifica existência REAL de ficheiros no disco
+[2] FASE 2C verifica existência REAL de ficheiros no disco + self-heal
 [3] main() verifica fase_ja_completa COM validação de ficheiros
 [4] Resolução DNS local antes de SSH (evita 'Temporary failure in name resolution')
 [5] Pre-flight check na FASE 6 verifica ficheiros antes de iniciar
 [6] Se ficheiros não existem, força re-download independente do checkpoint
-[7] SELF-HEAL: FASE2C_DOWNLOAD é reconciliada com o disco em TODOS os pontos de
-    decisão (verificar_fase2c_completa, fases_faltantes_para_envio e FASE 6),
-    eliminando o bloqueio "FASE 6 BLOQUEADA - FASE2C_DOWNLOAD" quando os .txt existem.
-[8] testar_tokens_desec volta a validar tokens em recuperação (não confia cegamente).
+[7] SSHTransportPool: Pool de conexões SSH para evitar "Connect failed" (esgotamento de canais)
 """
 import os
 import sys
@@ -753,9 +750,6 @@ def adaptar_batch_size(provedor, resultado):
             return GLOBAL["rate_limits_aprendidos"][provedor], "metade"
         return limite_atual, "mantido"
 
-# =============================================================================
-# CORREÇÃO CRÍTICA: limpar_logs_antigos NÃO APAGA .txt em modo recuperação
-# =============================================================================
 def limpar_logs_antigos(preservar_checkpoints=True, preservar_saida=False):
     if os.path.exists(LOG_DIR):
         shutil.rmtree(LOG_DIR, ignore_errors=True)
@@ -972,15 +966,7 @@ def marcar_fase(chave, ok, detalhe=""):
     CHECKPOINT.atualizar_fase(chave, ok, detalhe)
     dizer(("[OK] " if ok else "[FALHOU] ") + chave + " -> " + str(detalhe)[:150])
 
-# =============================================================================
-# CORREÇÃO CRÍTICA: validação de FASE2C baseada no DISCO (fonte de verdade)
-# =============================================================================
 def validar_fase2c_no_disco(provedores):
-    """Conta quantos ficheiros .txt reais e não-vazios existem no disco.
-
-    Retorna (ficheiros_ok, disk_ok) onde disk_ok indica se pelo menos 80%
-    dos provedores esperados possuem ficheiro com conteúdo.
-    """
     if not provedores:
         return 0, False
     ficheiros_ok = 0
@@ -996,8 +982,6 @@ def validar_fase2c_no_disco(provedores):
 
 def fases_faltantes_para_envio():
     faltam = CHECKPOINT.fases_faltantes(FASES_OBRIGATORIAS_ANTES_ENVIO)
-    # SELF-HEAL: se FASE2C_DOWNLOAD consta como faltante mas os ficheiros existem
-    # no disco, reconcilia o checkpoint e reavalia a lista de fases faltantes.
     if "FASE2C_DOWNLOAD" in faltam:
         provs = GLOBAL.get("_fase2c_provedores") or []
         if provs:
@@ -1346,8 +1330,6 @@ DOM_TOKEN_LOCK = threading.RLock()
 
 def testar_tokens_desec():
     definir_fase("FASE 1 - Validacao dos tokens deSEC")
-    # CORREÇÃO: só reutiliza cache se realmente houver tokens validados em memória.
-    # Em recuperação a lista global está vazia, portanto volta a validar contra a API.
     if fase_ja_completa("FASE1_TOKENS") and DESEC_TOKENS_VALIDOS:
         dizer("  Fase 1 ja concluida e tokens em cache - a reutilizar " + str(len(DESEC_TOKENS_VALIDOS)))
         return list(DESEC_TOKENS_VALIDOS)
@@ -1588,19 +1570,13 @@ def baixar_snapshot_repo():
         evento.set()
     return resultado
 
-# =============================================================================
-# CORREÇÃO CRÍTICA: baixar_todos_emails_paralelo verifica existência REAL e
-# marca a fase com base exclusivamente no disco (fonte de verdade).
-# =============================================================================
 def baixar_todos_emails_paralelo(provedores):
     definir_fase("FASE 2C - Download HuggingFace (snapshot) + extraccao de emails")
     os.makedirs(DIR_EMAILS, exist_ok=True)
-    # Guarda a lista de provedores para validação/self-heal posterior.
     GLOBAL["_fase2c_provedores"] = list(provedores)
     livres = espaco_disco_livre_gb()
     dizer("  Espaco livre em /content: " + "{:.1f}".format(livres) + " GB")
 
-    # CORREÇÃO: Verificar se os ficheiros REALMENTE existem no disco
     ja_baixados = CHECKPOINT.obter_provedores_baixados()
     ja_baixados_reais = []
     for p in ja_baixados:
@@ -1624,7 +1600,6 @@ def baixar_todos_emails_paralelo(provedores):
     GLOBAL["pq_total"] = sum(len(v) for v in por_prov.values())
     dizer("  Parquets identificados: " + str(GLOBAL['pq_total']) + " em " + str(len(args)) + " provedores")
 
-    # Contar emails dos ficheiros que já existem
     emails_recuperados = 0
     for p in ja_baixados_reais:
         path_p = os.path.join(DIR_EMAILS, p + ".txt")
@@ -1641,7 +1616,6 @@ def baixar_todos_emails_paralelo(provedores):
     if emails_recuperados > 0:
         dizer("  Emails recuperados do disco: " + "{:,}".format(emails_recuperados))
 
-    # Só baixar snapshot se houver provedores que NÃO têm ficheiro
     provedores_sem_ficheiro = [p for p in provedores if p not in ja_baixados_reais and p in por_prov]
     raiz_local = None
     if provedores_sem_ficheiro:
@@ -1657,7 +1631,6 @@ def baixar_todos_emails_paralelo(provedores):
 
     if not itens_args:
         dizer("  Nenhum provedor precisa de processamento.")
-        # CORREÇÃO: marca a fase com base no disco, não em contadores em memória.
         ficheiros_ok, disk_ok = validar_fase2c_no_disco(provedores)
         marcar_fase("FASE2C_DOWNLOAD", disk_ok and ficheiros_ok > 0,
                     str(ficheiros_ok) + "/" + str(len(provedores)) + " ficheiros")
@@ -1678,7 +1651,6 @@ def baixar_todos_emails_paralelo(provedores):
             if GLOBAL.get("emergency_stop"):
                 break
 
-    # CORREÇÃO CRÍTICA: marcação final baseada exclusivamente no disco.
     ficheiros_ok, disk_ok = validar_fase2c_no_disco(provedores)
     dizer("  Emails extraidos: " + "{:,}".format(GLOBAL['emails_read']))
     dizer("  Parquets processados: " + str(GLOBAL['pq_downloaded']) + "/" + str(GLOBAL['pq_total']) + " | falhas: " + str(GLOBAL['pq_falhados']))
@@ -1686,14 +1658,10 @@ def baixar_todos_emails_paralelo(provedores):
     marcar_fase("FASE2C_DOWNLOAD", disk_ok and ficheiros_ok > 0,
                 str(ficheiros_ok) + "/" + str(len(provedores)) + " ficheiros")
 
-# =============================================================================
-# CORREÇÃO: processar_provedor_emails verifica se ficheiro existe
-# =============================================================================
 def processar_provedor_emails(args):
     prov, itens = args
     if GLOBAL.get("emergency_stop"):
         return prov, 0
-    # CORREÇÃO: Verificar se o ficheiro já existe no disco
     path = os.path.join(DIR_EMAILS, prov + ".txt")
     if os.path.exists(path) and os.path.getsize(path) > 0:
         try:
@@ -1973,6 +1941,168 @@ def gerar_ficheiros_finais():
     except Exception as e:
         dizer("  ERRO geral no upload: " + str(e))
 
+# =============================================================================
+# NOVO: SSHTransportPool para evitar "Connect failed" sob alta concorrência
+# =============================================================================
+class SSHTransportPool:
+    def __init__(self, relay_ip, ssh_connect_kwargs, max_channels_per_transport=20, max_transports=4, max_channels_per_destination=3):
+        self.relay_ip = relay_ip
+        self.ssh_connect_kwargs = ssh_connect_kwargs
+        self.max_channels_per_transport = max_channels_per_transport
+        self.max_transports = max_transports
+        self.max_channels_per_destination = max_channels_per_destination
+        
+        self._transports = []
+        self._condition = threading.Condition(threading.RLock())
+        self._channel_leases = {}
+        
+        self._destination_semaphores = {}
+        self._destination_lock = threading.Lock()
+        self._ulimit_checked = False
+
+    def _create_new_transport(self):
+        try:
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            client.connect(hostname=self.relay_ip, **self.ssh_connect_kwargs)
+            transport = client.get_transport()
+            if transport is None:
+                return None
+            transport.set_keepalive(15)
+            
+            if not self._ulimit_checked:
+                self._ulimit_checked = True
+                try:
+                    stdin, stdout, stderr = client.exec_command("ulimit -n 65535 2>/dev/null; ulimit -n", timeout=10)
+                    stdout.read()
+                except Exception:
+                    pass
+                    
+            return {
+                "client": client,
+                "transport": transport,
+                "semaphore": threading.BoundedSemaphore(self.max_channels_per_transport),
+                "active_channels": 0
+            }
+        except Exception as e:
+            debug_log(f"[SSH POOL] Falha ao criar novo transporte para {self.relay_ip}: {e}")
+            return None
+
+    def _get_destination_semaphore(self, dest_ip):
+        sem = self._destination_semaphores.get(dest_ip)
+        if sem is None:
+            with self._destination_lock:
+                sem = self._destination_semaphores.get(dest_ip)
+                if sem is None:
+                    sem = threading.BoundedSemaphore(self.max_channels_per_destination)
+                    self._destination_semaphores[dest_ip] = sem
+        return sem
+
+    def acquire_channel(self, dest_ip, dest_port, timeout=15):
+        destination_sem = self._get_destination_semaphore(dest_ip)
+        max_retries = 2
+        backoff_schedule = [1, 2]
+        
+        attempt = 0
+        while True:
+            slot = self._acquire_transport(timeout=10)
+            if slot is None:
+                return None
+                
+            got_dest = destination_sem.acquire(timeout=timeout)
+            if not got_dest:
+                self._release_transport(slot)
+                return None
+                
+            channel = None
+            try:
+                transport = slot["transport"]
+                if not transport.is_active():
+                    raise paramiko.SSHException("Transport not active")
+                    
+                channel = transport.open_channel(
+                    kind="direct-tcpip",
+                    dest_addr=(dest_ip, dest_port),
+                    src_addr=("127.0.0.1", 0),
+                    timeout=timeout
+                )
+                channel.settimeout(timeout)
+                channel._vp_pool = self
+                
+                with self._condition:
+                    self._channel_leases[id(channel)] = (slot, destination_sem)
+                return channel
+                
+            except Exception as e:
+                is_connect_failed = ("Connect failed" in str(e) or "Administratively prohibited" in str(e) or "Resource shortage" in str(e))
+                debug_log(f"[SSH POOL] Falha ao abrir canal para {dest_ip}:{dest_port} (tent {attempt+1}): {e}")
+                
+                if channel is not None:
+                    try: channel.close()
+                    except: pass
+                    
+                destination_sem.release()
+                self._release_transport(slot)
+                
+                if is_connect_failed and attempt < max_retries:
+                    time.sleep(backoff_schedule[attempt])
+                    attempt += 1
+                    continue
+                return None
+
+    def release_channel(self, channel):
+        if channel is None:
+            return
+        with self._condition:
+            lease = self._channel_leases.pop(id(channel), None)
+        try:
+            channel.close()
+        except Exception:
+            pass
+        finally:
+            if lease:
+                slot, dest_sem = lease
+                dest_sem.release()
+                self._release_transport(slot)
+
+    def _acquire_transport(self, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._condition:
+                alive = []
+                for slot in self._transports:
+                    if slot["transport"] and slot["transport"].is_active():
+                        alive.append(slot)
+                    else:
+                        if slot["active_channels"] == 0:
+                            try: slot["client"].close()
+                            except: pass
+                self._transports = alive
+                
+                for slot in self._transports:
+                    if slot["semaphore"].acquire(blocking=False):
+                        slot["active_channels"] += 1
+                        return slot
+                        
+                if len(self._transports) < self.max_transports:
+                    new_slot = self._create_new_transport()
+                    if new_slot:
+                        self._transports.append(new_slot)
+                        new_slot["semaphore"].acquire(blocking=False)
+                        new_slot["active_channels"] += 1
+                        return new_slot
+                        
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._condition.wait(timeout=min(remaining, 0.5))
+
+    def _release_transport(self, slot):
+        with self._condition:
+            slot["semaphore"].release()
+            slot["active_channels"] = max(0, slot["active_channels"] - 1)
+            self._condition.notify_all()
+
 class AracloudManager:
     def __init__(self):
         self.auth_url = ARACLOUD_AUTH_URL
@@ -2150,9 +2280,9 @@ class AracloudManager:
     def _abrir_ssh(self, nome_conta, ip, pem_path):
         if paramiko is None:
             debug_log("paramiko indisponivel - sem SSH")
-            return None
+            return None, None
         if not pem_path or not os.path.exists(pem_path):
-            return None
+            return None, None
         for usuario in ("ubuntu", "root"):
             try:
                 client = paramiko.SSHClient()
@@ -2162,10 +2292,10 @@ class AracloudManager:
                 except Exception:
                     pkey = paramiko.RSAKey.from_private_key_file(pem_path)
                     client.connect(hostname=ip, username=usuario, pkey=pkey, timeout=SSH_CONNECT_TIMEOUT, allow_agent=False, look_for_keys=False)
-                return client
+                return client, usuario
             except Exception as e:
                 debug_log("aracloud ssh " + nome_conta + " " + ip + " (" + usuario + "): " + str(e)[:120])
-        return None
+        return None, None
 
     def _registar_ip(self, conta_estado, ip, item_id, tipo, ssh_client, tbl=None, conta_lock=None):
         if conta_lock:
@@ -2259,17 +2389,39 @@ class AracloudManager:
         ips_base = self._ips_publicos_servidor(nome_conta, server_id)
         primary_ip = None
         ssh_prim = None
+        usuario = None
         for ipb in ips_base:
-            cli = self._abrir_ssh(nome_conta, ipb, pem_path)
+            cli, usr = self._abrir_ssh(nome_conta, ipb, pem_path)
             if cli is not None:
                 primary_ip = ipb
                 ssh_prim = cli
+                usuario = usr
                 break
         if not primary_ip:
             dizer("  AVISO: " + nome_conta + " sem IP publico acessivel por SSH - saltado")
             with GLOBAL["aracloud_lock"]:
                 GLOBAL["aracloud_contas"][nome_conta] = conta_estado
             return 0, False
+            
+        # Cria o Pool de Transportes SSH
+        pool = SSHTransportPool(
+            relay_ip=primary_ip,
+            ssh_connect_kwargs={
+                "username": usuario, "key_filename": pem_path, 
+                "timeout": SSH_CONNECT_TIMEOUT, "allow_agent": False, "look_for_keys": False
+            }
+        )
+        initial_transport = ssh_prim.get_transport()
+        if initial_transport:
+            initial_transport.set_keepalive(15)
+            pool._transports.append({
+                "client": ssh_prim,
+                "transport": initial_transport,
+                "semaphore": threading.BoundedSemaphore(pool.max_channels_per_transport),
+                "active_channels": 0
+            })
+        conta_estado["transport_pool"] = pool
+
         conta_lock = threading.Lock()
         self._registar_ip(conta_estado, primary_ip, None, "primario", ssh_prim, None, conta_lock)
         dizer("  ✅ IP Primário " + primary_ip + " activo em " + nome_conta)
@@ -2288,7 +2440,8 @@ class AracloudManager:
         for nome, estado in aracloud_items:
             prim = next((x["ip"] for x in estado.get("ips_ativos", []) if x.get("tipo") == "primario"), None)
             ssh_prim = GLOBAL.get("aracloud_clients_ssh", {}).get(prim) if prim else None
-            if not ssh_prim:
+            pool = estado.get("transport_pool")
+            if not pool:
                 continue
             if prim in vistos:
                 continue
@@ -2298,46 +2451,20 @@ class AracloudManager:
             workers.append({
                 "worker_id": "W" + str(i + 1).zfill(2),
                 "ip": prim, "domain": dominio, "conta_dkim": conta_dkim,
-                "ssh_client": ssh_prim, "ip_primario": prim, "conta_nome": nome,
+                "ssh_client": ssh_prim, "transport_pool": pool, "ip_primario": prim, "conta_nome": nome,
                 "idx": i,
             })
             i += 1
         return workers
 
-    def abrir_canal_smtp_aracloud(self, ssh_client, mx_host, porta=25, timeout=None):
-        if ssh_client is None:
-            return None
-        if timeout is None:
-            timeout = SSH_TUNNEL_TIMEOUT
-        mx_ip = resolver_hostname_para_ip(mx_host)
-        if mx_ip is None:
-            debug_log("abrir_canal_smtp_aracloud: DNS local falhou para " + mx_host)
-            return None
-        sem = obter_semaforo_transport(str(id(ssh_client)), limite=4)
-        if not sem.acquire(timeout=20):
-            with GLOBAL["stats_lock"]:
-                GLOBAL["hs_fail_channel"] = GLOBAL.get("hs_fail_channel", 0) + 1
-            return None
-        try:
-            transport = ssh_client.get_transport()
-            if transport is None or not transport.is_active():
-                sem.release()
-                return None
-            canal = transport.open_channel("direct-tcpip", (mx_ip, porta), ("127.0.0.1", 0))
-            canal.settimeout(timeout)
-            try:
-                canal._vp_sem = sem
-            except Exception:
-                sem.release()
-            return canal
-        except Exception as e:
-            debug_log("abrir_canal_smtp_aracloud " + str(mx_host) + ": " + str(e)[:160])
-            sem.release()
-            return None
-
 def fechar_canal(canal):
     if canal is None:
         return
+    pool = getattr(canal, "_vp_pool", None)
+    if pool is not None:
+        pool.release_channel(canal)
+        return
+        
     sem = getattr(canal, "_vp_sem", None)
     try:
         canal.close()
@@ -2483,46 +2610,52 @@ def _ler_banner_com_deadline(canal, timeout_total=20):
 
 def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip = worker_ctx.get("ip") if worker_ctx else None
-    ssh_client = worker_ctx.get("ssh_client") if worker_ctx else None
+    pool = worker_ctx.get("transport_pool") if worker_ctx else None
     worker_id = worker_ctx.get("worker_id") if worker_ctx else "---"
-    if not ssh_client:
-        smtp_log_raw(worker_id, ip, provedor, "🛑 sem ssh_client - nao e possivel ligar")
+    
+    if not pool:
+        smtp_log_raw(worker_id, ip, provedor, "🛑 sem transport_pool - nao e possivel ligar")
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
-        return None, None, "sem_ssh"
+        return None, None, "sem_pool"
+        
     mx_ip = resolver_hostname_para_ip(mx_host)
     if mx_ip is None:
         smtp_log_raw(worker_id, ip, provedor, "    DNS LOCAL FALHOU para " + mx_host)
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return None, None, "dns_local_fail"
+        
     canal = None
     try:
-        smtp_log_raw(worker_id, ip, provedor, "    ARACLOUD DIRECT-TCP " + str(ip) + " -> " + mx_ip + ":25 (host=" + mx_host + ")")
-        transport = ssh_client.get_transport()
-        if not transport or not transport.is_active():
+        smtp_log_raw(worker_id, ip, provedor, "    ARACLOUD POOL " + str(ip) + " -> " + mx_ip + ":25 (host=" + mx_host + ")")
+        canal = pool.acquire_channel(mx_ip, 25, timeout=timeout)
+        if canal is None:
             with GLOBAL["stats_lock"]:
                 GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
-            return None, None, "transport_morto"
-        canal = transport.open_channel("direct-tcpip", (mx_ip, 25), ("127.0.0.1", 0))
-        canal.settimeout(timeout)
+            return None, None, "pool_exhausted"
+            
         banner = _ler_banner_com_deadline(canal, timeout_total=max(10, timeout))
         smtp_log_raw(worker_id, ip, provedor, "    Banner: " + str(banner)[:90])
         if banner and banner.startswith("220"):
             return canal, banner, "direct_tcpip"
+            
         fechar_canal(canal)
+        canal = None
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return None, None, "banner_invalido"
     except socket.timeout:
         smtp_log_raw(worker_id, ip, provedor, "    TIMEOUT em " + mx_host + " (" + mx_ip + ") via " + str(ip))
         fechar_canal(canal)
+        canal = None
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_timeout"] = GLOBAL.get("hs_fail_timeout", 0) + 1
         return None, None, "timeout"
     except Exception as e:
         smtp_log_raw(worker_id, ip, provedor, "    ERRO proxy " + str(ip) + ": " + str(e)[:110])
         fechar_canal(canal)
+        canal = None
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return None, None, "erro"
@@ -3659,11 +3792,9 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
 def fase_envio_massivo(mxs, contas, html_base):
     global ARACLOUD_MGR_SINGLETON
     definir_fase("FASE 6 - Envio massivo PARALELO HIERÁRQUICO (IPs Primários | Batches de 11 Identidades)")
-    # Garante que a lista de provedores está disponível para self-heal.
     GLOBAL["_fase2c_provedores"] = sorted(mxs.keys())
     faltam = fases_faltantes_para_envio()
     if faltam:
-        # CORREÇÃO CRÍTICA: self-heal final para FASE2C_DOWNLOAD usando os mxs atuais.
         if "FASE2C_DOWNLOAD" in faltam:
             ficheiros_ok, disk_ok = validar_fase2c_no_disco(sorted(mxs.keys()))
             if disk_ok:
@@ -3678,7 +3809,6 @@ def fase_envio_massivo(mxs, contas, html_base):
         marcar_fase("FASE6_ENVIO", False, "sem contas")
         return
 
-    # CORREÇÃO CRÍTICA: Pre-flight check - verificar que os ficheiros EXISTEM
     ficheiros_ok = 0
     ficheiros_faltam = 0
     for prov in mxs.keys():
@@ -3921,15 +4051,7 @@ def baixar_ficheiros_campanha():
     except Exception as e:
         dizer("  AVISO: Falha ao baixar " + MAIL_FROM_FILE_LOCAL + ": " + str(e)[:100])
 
-# =============================================================================
-# CORREÇÃO CRÍTICA NO MAIN: Verificar existência de ficheiros antes de pular fases
-# =============================================================================
 def verificar_fase2c_completa(provedores_esperados):
-    """Verifica se a FASE 2C está realmente completa.
-
-    A fonte de verdade é o DISCO: se os ficheiros existem, a fase é considerada
-    completa e o checkpoint é reconciliado (self-heal) para evitar bloqueios.
-    """
     ficheiros_ok, disk_ok = validar_fase2c_no_disco(provedores_esperados)
     if not disk_ok:
         return False
@@ -4015,7 +4137,7 @@ def main():
                 _estado["ips_ativos"] = _norm
                 if _mgr._autenticar(_nome, _cd.get("cred", {})):
                     _prim = next((x["ip"] for x in _norm if x.get("tipo") == "primario"), None)
-                    _ssh_prim = _mgr._abrir_ssh(_nome, _prim, _pem) if _prim else None
+                    _ssh_prim, _usuario = _mgr._abrir_ssh(_nome, _prim, _pem) if _prim else (None, None)
                     if _ssh_prim is not None:
                         for ip_info in list(_estado.get("ips_ativos", [])):
                             _ip = ip_info.get("ip")
@@ -4023,7 +4145,26 @@ def main():
                                 with GLOBAL_IP_REG_LOCK:
                                     if _ip not in GLOBAL["aracloud_ips_ativos"]:
                                         GLOBAL["aracloud_ips_ativos"].append(_ip)
+                                
+                                pool = SSHTransportPool(
+                                    relay_ip=_ip,
+                                    ssh_connect_kwargs={
+                                        "username": _usuario, "key_filename": _pem, 
+                                        "timeout": SSH_CONNECT_TIMEOUT, "allow_agent": False, "look_for_keys": False
+                                    }
+                                )
+                                initial_transport = _ssh_prim.get_transport()
+                                if initial_transport:
+                                    initial_transport.set_keepalive(15)
+                                    pool._transports.append({
+                                        "client": _ssh_prim,
+                                        "transport": initial_transport,
+                                        "semaphore": threading.BoundedSemaphore(pool.max_channels_per_transport),
+                                        "active_channels": 0
+                                    })
+                                
                                 GLOBAL["aracloud_clients_ssh"][_ip] = _ssh_prim
+                                _estado["transport_pool"] = pool
                                 with GLOBAL["orcamento_lock"]:
                                     GLOBAL.setdefault("orcamento_por_ip", {}).setdefault(_ip, {})
                                 reconectados += 1
@@ -4089,7 +4230,7 @@ def main():
     time.sleep(1)
     dizer("VERISCOPE V23.11 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: IPs Primários Puros | 110 Identidades | Bulk DNS | Limite 2000/Identidade")
-    dizer("[V23.11-FINAL] DNS local antes SSH | Ficheiros preservados | Pre-flight FASE6 | Self-heal FASE2C")
+    dizer("[V23.11-FINAL] DNS local antes SSH | Ficheiros preservados | Pre-flight FASE6 | Self-heal FASE2C | SSH POOL")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
@@ -4124,19 +4265,14 @@ def main():
             raise KeyboardInterrupt()
         provedores = descobrir_provedores_reais()
         mxs = resolver_mxs_paralelo(provedores)
-        # Disponibiliza a lista de provedores para validação/self-heal da FASE 2C.
         GLOBAL["_fase2c_provedores"] = sorted(mxs.keys())
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
-        # CORREÇÃO CRÍTICA: Verificar se FASE 2C está realmente completa antes de pular.
-        # verificar_fase2c_completa já reconcilia o checkpoint se os ficheiros existirem.
         if verificar_fase2c_completa(sorted(mxs.keys())):
             dizer("  FASE 2C já concluída (ficheiros no disco OK) - a saltar download")
         else:
             dizer("  FASE 2C NÃO completa - a executar download...")
             baixar_todos_emails_paralelo(sorted(mxs.keys()))
-        # GARANTIA FINAL: se os ficheiros existem, força a marcação FASE2C_DOWNLOAD
-        # independentemente de qualquer estado prévio do checkpoint.
         _fok, _dok = validar_fase2c_no_disco(sorted(mxs.keys()))
         if _dok and not fase_ja_completa("FASE2C_DOWNLOAD"):
             marcar_fase("FASE2C_DOWNLOAD", True,
