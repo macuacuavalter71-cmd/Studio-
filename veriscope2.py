@@ -13,9 +13,10 @@ CORREÇÕES CRÍTICAS V23.11-AUDIT-FULL:
 [8] CORREÇÃO CRÍTICA INFINITE LOOP: Workers terminam gracefulmente se a identidade já atingiu o limite.
 [9] CORREÇÃO Dashboard: Contadores actualizados ao recuperar checkpoints.
 [10] Flexibilidade de IPs: Funciona com qualquer número de IPs Aracloud (1 a N).
-[11] CORREÇÃO DNS SSH: Resolução de hostname->IP LOCAL antes de abrir canal SSH (evita 'Temporary failure in name resolution').
-[12] CORREÇÃO WORKERS: Limites razoáveis de threads (não 9999).
-[13] CORREÇÃO THREAD SAFETY: Locks consistentes em acessos a GLOBAL.
+[11] CORREÇÃO DNS SSH: Resolução hostname->IP LOCAL antes de abrir canal SSH.
+[12] CORREÇÃO FICHEIROS: limpar_logs_antigos NÃO apaga emails .txt.
+[13] CORREÇÃO WORKERS: Limites razoáveis de threads.
+[14] CORREÇÃO DIAGNÓSTICO: Logging detalhado quando ficheiros faltam.
 """
 import os
 import sys
@@ -278,34 +279,28 @@ FASES_OBRIGATORIAS_ANTES_ENVIO = [
 # =============================================================================
 _HOSTNAME_IP_CACHE = {}
 _HOSTNAME_IP_CACHE_LOCK = threading.Lock()
-_HOSTNAME_CACHE_TTL = 300  # 5 minutos
+_HOSTNAME_CACHE_TTL = 300
 
 def resolver_hostname_para_ip(hostname):
-    """Resolve hostname para IP LOCALMENTE antes de passar ao canal SSH.
-    Isto evita que o servidor remoto tenha de fazer resolução DNS."""
     if not hostname:
         return None
-    # Já é um IP?
     try:
         ipaddress.ip_address(hostname)
         return hostname
     except ValueError:
         pass
-    # Verificar cache
     with _HOSTNAME_IP_CACHE_LOCK:
         entry = _HOSTNAME_IP_CACHE.get(hostname)
         if entry:
             ip, ts = entry
             if time.time() - ts < _HOSTNAME_CACHE_TTL:
                 return ip
-    # Resolver localmente
     try:
         ip = socket.gethostbyname(hostname)
         with _HOSTNAME_IP_CACHE_LOCK:
             _HOSTNAME_IP_CACHE[hostname] = (ip, time.time())
         return ip
     except socket.gaierror:
-        # Tentar com dnspython como fallback
         try:
             answers = dns.resolver.resolve(hostname, 'A')
             if answers:
@@ -775,17 +770,12 @@ def adaptar_batch_size(provedor, resultado):
         return limite_atual, "mantido"
 
 def limpar_logs_antigos(preservar_checkpoints=True, preservar_saida=False):
+    # CORREÇÃO CRÍTICA: NUNCA apagar ficheiros de email .txt em DIR_EMAILS
     if os.path.exists(LOG_DIR):
         shutil.rmtree(LOG_DIR, ignore_errors=True)
     os.makedirs(LOG_DIR, exist_ok=True)
-    if os.path.exists(DIR_EMAILS):
-        for f in glob.glob(os.path.join(DIR_EMAILS, "*.txt")):
-            try:
-                os.remove(f)
-            except Exception:
-                pass
-    else:
-        os.makedirs(DIR_EMAILS, exist_ok=True)
+    # CORREÇÃO: Não apagar ficheiros .txt de emails - apenas garantir que o diretório existe
+    os.makedirs(DIR_EMAILS, exist_ok=True)
     os.makedirs(DIR_AUDIT, exist_ok=True)
     os.makedirs(DIR_PROXIES, exist_ok=True)
     os.makedirs(DIR_ARACLOUD, exist_ok=True)
@@ -1109,7 +1099,7 @@ def render_dashboard_text():
         raw_up = GLOBAL.get("smtp_raw_uploads", 0)
         provs_conc = GLOBAL["provs_concluidos"]
         prov_tot_env = GLOBAL["prov_total_envio"]
-    rate = aceites / el
+    rate = aceites / el if el > 0 else 0
     taxa_total = aceites / max(1, tentativas) * 100
     disco = espaco_disco_livre_gb()
     disco_str = ("{:.0f}GB".format(disco)) if disco >= 0 else "?"
@@ -1576,9 +1566,19 @@ def baixar_todos_emails_paralelo(provedores):
     os.makedirs(DIR_EMAILS, exist_ok=True)
     livres = espaco_disco_livre_gb()
     dizer("  Espaco livre em /content: " + "{:.1f}".format(livres) + " GB")
+    # CORREÇÃO CRÍTICA: Verificar se os ficheiros já existem ANTES de decidir saltar
     ja_baixados = CHECKPOINT.obter_provedores_baixados()
-    if ja_baixados:
-        dizer("  Provedores ja baixados no checkpoint: " + str(len(ja_baixados)))
+    # Filtrar apenas os que REALMENTE têm ficheiro no disco
+    ja_baixados_reais = []
+    for p in ja_baixados:
+        path_p = os.path.join(DIR_EMAILS, p + ".txt")
+        if os.path.exists(path_p) and os.path.getsize(path_p) > 0:
+            ja_baixados_reais.append(p)
+    if ja_baixados_reais:
+        dizer("  Provedores ja baixados COM FICHEIRO NO DISCO: " + str(len(ja_baixados_reais)))
+    else:
+        dizer("  AVISO: Checkpoint diz " + str(len(ja_baixados)) + " baixados mas 0 ficheiros no disco. A re-baixar tudo.")
+        ja_baixados_reais = []
     todos = listar_ficheiros_repo()
     por_prov = defaultdict(list)
     for f in todos:
@@ -1590,26 +1590,36 @@ def baixar_todos_emails_paralelo(provedores):
     GLOBAL["pq_total"] = sum(len(v) for v in por_prov.values())
     dizer("  Parquets identificados: " + str(GLOBAL['pq_total']) + " em " + str(len(args)) + " provedores")
     emails_recuperados = 0
-    for p in ja_baixados:
+    for p in ja_baixados_reais:
         path_p = os.path.join(DIR_EMAILS, p + ".txt")
-        if os.path.exists(path_p):
-            try:
-                with open(path_p, "r", encoding="utf-8", errors="ignore") as f:
-                    n = sum(1 for _ in f)
-                with GLOBAL["stats_lock"]:
-                    GLOBAL["emails_read"] += n
-                    GLOBAL["prov_processed"] += 1
-                    GLOBAL["pq_downloaded"] += len(por_prov.get(p, []))
-                emails_recuperados += n
-            except Exception:
-                pass
+        try:
+            with open(path_p, "r", encoding="utf-8", errors="ignore") as f:
+                n = sum(1 for _ in f)
+            with GLOBAL["stats_lock"]:
+                GLOBAL["emails_read"] += n
+                GLOBAL["prov_processed"] += 1
+                GLOBAL["pq_downloaded"] += len(por_prov.get(p, []))
+            emails_recuperados += n
+        except Exception:
+            pass
     if emails_recuperados > 0:
-        dizer("  Emails recuperados do checkpoint: " + "{:,}".format(emails_recuperados))
-    raiz_local = baixar_snapshot_repo()
-    if raiz_local:
-        itens_args = [(p, [(rel, os.path.join(raiz_local, rel) if os.path.exists(os.path.join(raiz_local, rel)) else None) for rel in rels]) for p, rels in args]
+        dizer("  Emails recuperados do disco: " + "{:,}".format(emails_recuperados))
+    # CORREÇÃO: Só baixar snapshot se houver provedores que NÃO têm ficheiro
+    provedores_sem_ficheiro = [p for p in provedores if p not in ja_baixados_reais and p in por_prov]
+    raiz_local = None
+    if provedores_sem_ficheiro:
+        dizer("  " + str(len(provedores_sem_ficheiro)) + " provedores precisam de download.")
+        raiz_local = baixar_snapshot_repo()
     else:
-        itens_args = [(p, [(rel, None) for rel in rels]) for p, rels in args]
+        dizer("  Todos os provedores já têm ficheiro. Snapshot não necessário.")
+    if raiz_local:
+        itens_args = [(p, [(rel, os.path.join(raiz_local, rel) if os.path.exists(os.path.join(raiz_local, rel)) else None) for rel in rels]) for p, rels in args if p in provedores_sem_ficheiro]
+    else:
+        itens_args = [(p, [(rel, None) for rel in rels]) for p, rels in args if p in provedores_sem_ficheiro]
+    if not itens_args:
+        dizer("  Nenhum provedor precisa de processamento.")
+        marcar_fase("FASE2C_DOWNLOAD", True, "todos já no disco")
+        return
     if GLOBAL.get("emergency_stop"):
         marcar_fase("FASE2C_DOWNLOAD", False, "paragem de emergencia")
         return
@@ -1632,21 +1642,20 @@ def processar_provedor_emails(args):
     prov, itens = args
     if GLOBAL.get("emergency_stop"):
         return prov, 0
-    if CHECKPOINT.provedor_ja_baixado(prov):
-        path = os.path.join(DIR_EMAILS, prov + ".txt")
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    n = sum(1 for _ in f)
-                with GLOBAL["stats_lock"]:
-                    GLOBAL["pq_downloaded"] += len(itens)
-                    GLOBAL["prov_processed"] += 1
-                    GLOBAL["emails_read"] += n
-                return prov, n
-            except Exception:
-                pass
-    os.makedirs(DIR_EMAILS, exist_ok=True)
+    # CORREÇÃO: Verificar se o ficheiro já existe no disco (não confiar só no checkpoint)
     path = os.path.join(DIR_EMAILS, prov + ".txt")
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                n = sum(1 for _ in f)
+            with GLOBAL["stats_lock"]:
+                GLOBAL["pq_downloaded"] += len(itens)
+                GLOBAL["prov_processed"] += 1
+                GLOBAL["emails_read"] += n
+            return prov, n
+        except Exception:
+            pass
+    os.makedirs(DIR_EMAILS, exist_ok=True)
     temp_path = path + ".tmp"
     seen = set()
     total = 0
@@ -2247,7 +2256,6 @@ class AracloudManager:
             return None
         if timeout is None:
             timeout = SSH_TUNNEL_TIMEOUT
-        # CORREÇÃO CRÍTICA: Resolver hostname para IP localmente
         mx_ip = resolver_hostname_para_ip(mx_host)
         if mx_ip is None:
             debug_log("abrir_canal_smtp_aracloud: DNS local falhou para " + mx_host)
@@ -2274,24 +2282,6 @@ class AracloudManager:
             debug_log("abrir_canal_smtp_aracloud " + str(mx_host) + ": " + str(e)[:160])
             sem.release()
             return None
-
-    def fechar_canal(canal):
-        if canal is None:
-            return
-        sem = getattr(canal, "_vp_sem", None)
-        try:
-            canal.close()
-        except Exception:
-            pass
-        if sem is not None:
-            try:
-                sem.release()
-            except Exception:
-                pass
-            try:
-                canal._vp_sem = None
-            except Exception:
-                pass
 
 def fechar_canal(canal):
     if canal is None:
@@ -2448,7 +2438,7 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
         with GLOBAL["stats_lock"]:
             GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
         return None, None, "sem_ssh"
-    # CORREÇÃO CRÍTICA: Resolver hostname para IP LOCALMENTE antes de abrir canal SSH
+    # CORREÇÃO CRÍTICA: Resolver hostname para IP LOCALMENTE
     mx_ip = resolver_hostname_para_ip(mx_host)
     if mx_ip is None:
         smtp_log_raw(worker_id, ip, provedor, "    DNS LOCAL FALHOU para " + mx_host)
@@ -2463,7 +2453,6 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
             with GLOBAL["stats_lock"]:
                 GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
             return None, None, "transport_morto"
-        # Usar IP resolvido em vez do hostname
         canal = transport.open_channel("direct-tcpip", (mx_ip, 25), ("127.0.0.1", 0))
         canal.settimeout(timeout)
         banner = _ler_banner_com_deadline(canal, timeout_total=max(10, timeout))
@@ -3031,11 +3020,11 @@ def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", prove
             if dt >= (SMTP_RECV_TIMEOUT - 2):
                 with GLOBAL["stats_lock"]:
                     GLOBAL["hs_fail_timeout"] = GLOBAL.get("hs_fail_timeout", 0) + 1
-                smtp_log_raw(worker_id, worker_ip, provedor, "  ⏱ EHLO TIMEOUT (" + "{:.1f}".format(dt) + "s) — servidor nao respondeu")
+                smtp_log_raw(worker_id, worker_ip, provedor, "  ⏱ EHLO TIMEOUT (" + "{:.1f}".format(dt) + "s)")
             else:
                 with GLOBAL["stats_lock"]:
                     GLOBAL["hs_fail_conn"] = GLOBAL.get("hs_fail_conn", 0) + 1
-                smtp_log_raw(worker_id, worker_ip, provedor, "  🔌 EHLO: conexao fechada pelo servidor (" + "{:.1f}".format(dt) + "s)")
+                smtp_log_raw(worker_id, worker_ip, provedor, "  🔌 EHLO: conexao fechada (" + "{:.1f}".format(dt) + "s)")
             return sock, False
         if not ehlo_resp[0].startswith("250"):
             with GLOBAL["stats_lock"]:
@@ -3130,7 +3119,15 @@ def enviar_para_provedor(task):
     worker_ip = worker_ctx.get("ip", "---") if worker_ctx else "---"
     path = os.path.join(DIR_EMAILS, prov + ".txt")
     res = {"provedor": prov, "aceites": 0, "tentados": 0, "rejeitados": 0, "erros": 0, "user_unknown": 0, "via_aracloud": 0, "smtp_4xx": 0, "smtp_5xx": 0, "smtp_retries": 0, "concluido": False}
-    if not os.path.exists(path) or os.path.getsize(path) == 0 or not contas_pool:
+    # CORREÇÃO: Logging detalhado quando ficheiro falta
+    if not os.path.exists(path):
+        smtp_log_raw(worker_id, worker_ip, prov, "⚠️ FICHEIRO NÃO EXISTE: " + path)
+        return res
+    if os.path.getsize(path) == 0:
+        smtp_log_raw(worker_id, worker_ip, prov, "⚠️ FICHEIRO VAZIO: " + path)
+        return res
+    if not contas_pool:
+        smtp_log_raw(worker_id, worker_ip, prov, "⚠️ SEM CONTAS NO POOL")
         return res
     if worker_ctx:
         with GLOBAL["orcamento_lock"]:
@@ -3182,7 +3179,7 @@ def enviar_para_provedor(task):
             identity_id = conta.get("identity_id", "unknown")
             sent_identity = get_identity_sent_count(identity_id)
             if sent_identity >= MAX_EMAILS_POR_IDENTIDADE:
-                smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE " + identity_id + " ATINGIU LIMITE DE " + str(MAX_EMAILS_POR_IDENTIDADE) + " - A PARAR JANELA")
+                smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE " + identity_id + " ATINGIU LIMITE - A PARAR JANELA")
                 break
             if worker_ctx:
                 with GLOBAL["orcamento_lock"]:
@@ -3285,7 +3282,7 @@ def enviar_para_provedor(task):
                                 if classe == "TLS_OBRIGATORIO":
                                     with GLOBAL["stats_lock"]:
                                         GLOBAL["hs_fail_tls_required"] = GLOBAL.get("hs_fail_tls_required", 0) + 1
-                                    smtp_log_raw(worker_id, worker_ip, prov, "  🔒 SERVIDOR EXIGE STARTTLS - nao e possivel em tunel SSH")
+                                    smtp_log_raw(worker_id, worker_ip, prov, "  🔒 SERVIDOR EXIGE STARTTLS")
                                     fechar_canal(sock)
                                     res["erros"] += len(batch)
                                     with GLOBAL["stats_lock"]:
@@ -3372,7 +3369,7 @@ def enviar_para_provedor(task):
                                         res["smtp_5xx"] += 1
                                         with GLOBAL["stats_lock"]:
                                             GLOBAL["smtp_5xx"] += 1
-                                        smtp_log_raw(worker_id, worker_ip, prov, "🛑 BLACKLIST (554) - IP " + str(worker_ip) + " marcado para rotação")
+                                        smtp_log_raw(worker_id, worker_ip, prov, "🛑 BLACKLIST (554)")
                                         GLOBAL["spf_sujo"] = True
                                         registrar_rejeicao(em, prov, smtp_code, smtp_message)
                                         res["rejeitados"] += 1
@@ -3416,7 +3413,7 @@ def enviar_para_provedor(task):
                                 with GLOBAL["stats_lock"]:
                                     GLOBAL["smtp_abandonados"] += 1
                                     GLOBAL["greylist_attempts_map"].pop((prov, em_gl), None)
-                                smtp_log("ABANDONADO (greylist max " + str(new_tent) + "): " + em_gl + " para " + prov)
+                                smtp_log("ABANDONADO (greylist max " + str(new_tent) + "): " + em_gl)
                                 continue
                             with GLOBAL["stats_lock"]:
                                 GLOBAL["greylist_attempts_map"][(prov, em_gl)] = new_tent
@@ -3532,7 +3529,7 @@ def enviar_para_provedor(task):
         with GLOBAL["stats_lock"]:
             GLOBAL["provedores_concluidos_set"].add(prov)
             GLOBAL["provs_concluidos"] = len(GLOBAL["provedores_concluidos_set"])
-    smtp_log_raw(worker_id, worker_ip, prov, "=== FIM " + prov + ": + " + str(res['aceites']) + " aceites / " + str(res['tentados']) + " tentados (total prov: " + str(agregado.get('aceites', 0)) + ") ===")
+    smtp_log_raw(worker_id, worker_ip, prov, "=== FIM " + prov + ": + " + str(res['aceites']) + " aceites / " + str(res['tentados']) + " tentados ===")
     return res
 
 def worker_loop(worker_ctx, mxs, contas, html_base):
@@ -3556,7 +3553,7 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
     identity_id = conta_dkim.get("identity_id")
     sent_identity = get_identity_sent_count(identity_id)
     if sent_identity >= MAX_EMAILS_POR_IDENTIDADE:
-        smtp_log_raw(worker_id, worker_ip, "-", "IDENTIDADE " + identity_id + " JÁ ESGOTADA (" + str(sent_identity) + "/" + str(MAX_EMAILS_POR_IDENTIDADE) + ") - A TERMINAR")
+        smtp_log_raw(worker_id, worker_ip, "-", "IDENTIDADE " + identity_id + " JÁ ESGOTADA - A TERMINAR")
         with GLOBAL["workers_lock"]:
             GLOBAL["workers_ativos"] = max(0, GLOBAL.get("workers_ativos", 0) - 1)
         return
@@ -3570,7 +3567,7 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
             if prov not in mxs or not mxs[prov]:
                 continue
             if identity_reached_limit(identity_id):
-                smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE " + identity_id + " ATINGIU LIMITE GLOBAL - WORKER A TERMINAR")
+                smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE ATINGIU LIMITE GLOBAL - WORKER A TERMINAR")
                 break
             with GLOBAL["orcamento_lock"]:
                 orc_ip = GLOBAL["orcamento_por_ip"].get(worker_ip, {})
@@ -3595,7 +3592,7 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
                 else:
                     ciclos_sem_envio += 1
                 if identity_reached_limit(identity_id):
-                    smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE " + identity_id + " ATINGIU LIMITE GLOBAL - WORKER A TERMINAR")
+                    smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE ATINGIU LIMITE GLOBAL - WORKER A TERMINAR")
                     break
                 with GLOBAL["orcamento_lock"]:
                     orc_ip = GLOBAL["orcamento_por_ip"].get(worker_ip, {})
@@ -3627,6 +3624,26 @@ def fase_envio_massivo(mxs, contas, html_base):
     if not contas:
         marcar_fase("FASE6_ENVIO", False, "sem contas")
         return
+    # CORREÇÃO CRÍTICA: Verificar que os ficheiros de email EXISTEM antes de iniciar
+    ficheiros_ok = 0
+    ficheiros_faltam = 0
+    for prov in mxs.keys():
+        path = os.path.join(DIR_EMAILS, prov + ".txt")
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            ficheiros_ok += 1
+        else:
+            ficheiros_faltam += 1
+    dizer("  [PRE-FLIGHT] Ficheiros de email: " + str(ficheiros_ok) + " OK, " + str(ficheiros_faltam) + " FALTAM")
+    if ficheiros_ok == 0:
+        dizer("  ⚠️ ERRO CRÍTICO: NENHUM ficheiro de email encontrado em " + DIR_EMAILS)
+        dizer("  ⚠️ A forçar re-download dos emails...")
+        baixar_todos_emails_paralelo(sorted(mxs.keys()))
+        # Verificar novamente
+        ficheiros_ok = sum(1 for p in mxs.keys() if os.path.exists(os.path.join(DIR_EMAILS, p + ".txt")) and os.path.getsize(os.path.join(DIR_EMAILS, p + ".txt")) > 0)
+        dizer("  [PRE-FLIGHT APÓS RE-DOWNLOAD] Ficheiros OK: " + str(ficheiros_ok))
+        if ficheiros_ok == 0:
+            marcar_fase("FASE6_ENVIO", False, "0 ficheiros de email disponíveis")
+            return
     aracloud_mgr = ARACLOUD_MGR_SINGLETON or AracloudManager()
     workers_config = aracloud_mgr.obter_lista_workers()
     if not workers_config:
@@ -3963,7 +3980,7 @@ def main():
                                 GLOBAL["aceites_emails"].add(row["email"].lower().strip())
                 with GLOBAL["aceites_lock"]:
                     n_ac = len(GLOBAL["aceites_emails"])
-                dizer("[RECUPERACAO] Aceites anteriores (dashboard actualizado): " + "{:,}".format(n_ac))
+                dizer("[RECUPERACAO] Aceites anteriores: " + "{:,}".format(n_ac))
             except Exception as e:
                 debug_log("recuperar aceites: " + str(e))
         if os.path.exists(UNKNOWN_FILE_LOCAL):
@@ -3979,6 +3996,7 @@ def main():
                 dizer("[RECUPERACAO] USER_UNKNOWNs anteriores: " + "{:,}".format(n_uk))
             except Exception as e:
                 debug_log("recuperar unknowns: " + str(e))
+        # CORREÇÃO: preservar ficheiros de email em modo recuperação
         limpar_logs_antigos(preservar_checkpoints=True, preservar_saida=True)
     else:
         limpar_logs_antigos(preservar_checkpoints=False, preservar_saida=False)
@@ -4001,8 +4019,7 @@ def main():
     time.sleep(1)
     dizer("VERISCOPE V23.11 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: IPs Primários Puros | 110 Identidades | Bulk DNS | Limite 2000/Identidade")
-    dizer("[V23.11] DNS com aspas TXT (deSEC compliant) | FASE 2.5 paralela | SMOKE TEST REMOVIDO")
-    dizer("[V23.11-CORRIGIDO] Resolução DNS local antes de SSH | Workers limitados")
+    dizer("[V23.11-FIX] DNS local antes SSH | Ficheiros preservados | Pre-flight check FASE6")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
@@ -4065,7 +4082,7 @@ def main():
             num_ips_ativos = len(GLOBAL.get("aracloud_ips_ativos", []))
         minimo_ips = min(4, num_ips_ativos) if num_ips_ativos > 0 else 1
         if num_ips_ativos == 0 and not fase_ja_completa("FASE25_ARACLOUD"):
-            dizer("  FASE 5 SALTADA (fail-fast): FASE25 falhou com 0 IPs - nada para aguardar")
+            dizer("  FASE 5 SALTADA (fail-fast): FASE25 falhou com 0 IPs")
         else:
             aguardar_ips_aracloud(minimo_ips, timeout_seg=ESPERA_POOL_ANTES_ENVIO)
         if GLOBAL.get("emergency_stop"):
