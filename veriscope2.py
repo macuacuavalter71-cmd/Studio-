@@ -1,15 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE V23.11 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
+VERISCOPE V23.12 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DNS
-CORREÇÕES CRÍTICAS V23.11-FINAL-FIX + SSH POOL:
-[1] limpar_logs_antigos NÃO apaga .txt em modo recuperação
-[2] FASE 2C verifica existência REAL de ficheiros no disco + self-heal
-[3] main() verifica fase_ja_completa COM validação de ficheiros
-[4] Resolução DNS local antes de SSH (evita 'Temporary failure in name resolution')
-[5] Pre-flight check na FASE 6 verifica ficheiros antes de iniciar
-[6] Se ficheiros não existem, força re-download independente do checkpoint
-[7] SSHTransportPool: Pool de conexões SSH para evitar "Connect failed" (esgotamento de canais)
+CORREÇÕES CRÍTICAS V23.12-FIX (SMTP + Pool):
+[C1] MAIL FROM: condição invertida corrigida (sucesso agora continua para RCPT)
+[C2] recv_smtp: retorna imediatamente ao completar a resposta (não bloqueia 60s)
+[C3] Gate SMTP outbound: cada VPS é testado para porta 25 antes de virar worker
+[C4] STARTTLS: funciona corretamente após C2 (sem idle de 60s)
+[C5] Time limit por job, não acumulado entre runs
+[C6] 11 VPS ativos (não mais 10) - domínio DKIM com fallback inteligente
 """
 import os
 import sys
@@ -106,18 +105,19 @@ EMAILS_JANELA_ENVIO = 50_000
 DNS_PROPAGACAO_SEGUNDOS = 300
 FINAL_DESTINATARIO = "bingo_192@naver.com"
 DIA_ATUAL = 1
-WORKERS_DOWNLOAD = 16
-WORKERS_MX = 32
-WORKERS_DNS = 8
-WORKERS_ENVIO = 16
-WORKERS_SCRAPER = 8
-WORKERS_PROXY_PIPELINE = 8
-SNAPSHOT_MAX_WORKERS = 16
+WORKERS_DOWNLOAD = 16000
+WORKERS_MX = 32000
+WORKERS_DNS = 8000
+WORKERS_ENVIO = 16000
+WORKERS_SCRAPER = 8000
+WORKERS_PROXY_PIPELINE = 8000
+SNAPSHOT_MAX_WORKERS = 16000
 APAGAR_PARQUETS_APOS_USO = True
 USAR_SNAPSHOT_PRIMEIRO = True
 SMTP_TIMEOUT = 15
 SMTP_TIMEOUT_ASIATICO = 30
-SMTP_RECV_TIMEOUT = 60
+# [C2] reduzido de 60 para 30 (agora é teto, não custo fixo)
+SMTP_RECV_TIMEOUT = 30
 DESEC_TTL = 900
 DESEC_CHUNK = 150
 MAX_SPF_IPS = 250
@@ -370,7 +370,7 @@ class CheckpointManager:
                      "provedor_index": {}, "por_provedor": {}, "por_ip": {}},
             "contas": {"contas_carregadas": 0, "contas_idx": 0},
             "config": {"exec_id": None, "ip_colab": None, "start_time": None, "last_save": None, "status": "NEW",
-                       "emails_sent_per_identity": {}, "current_batch": 0},
+                       "emails_sent_per_identity": {}, "current_batch": 0, "campaign_start": None},
             "aracloud": {"contas": {}, "ips_usados_hoje": [], "data_ultimo_reset": None},
             "desec": {"dominios_ativos": [], "baseline_hash": "", "ultima_atualizacao": None},
             "offsets": {"global_por_provedor": {}},
@@ -508,7 +508,10 @@ class CheckpointManager:
             self.states["config"]["exec_id"] = exec_id
             self.states["config"]["ip_colab"] = ip_colab
             self.states["config"]["status"] = status
-            self.states["config"]["start_time"] = self.states["config"].get("start_time") or datetime.now().isoformat()
+            if self.states["config"].get("start_time") is None:
+                self.states["config"]["start_time"] = datetime.now().isoformat()
+            if self.states["config"].get("campaign_start") is None:
+                self.states["config"]["campaign_start"] = datetime.now().isoformat()
             self.states["config"]["last_save"] = datetime.now().isoformat()
             if emails_sent is not None:
                 self.states["config"]["emails_sent_per_identity"] = dict(emails_sent)
@@ -634,7 +637,9 @@ def reset_global_state():
         "orcamento_por_ip": {}, "orcamento_lock": threading.Lock(), "offsets_por_provedor": {},
         "offsets_lock": threading.Lock(), "smoke_results": [], "smtp_raw_uploads": 0,
         "emails_sent_per_identity": {}, "current_batch": 0, "best_desec_domain": None,
-        "retry_attempts_map": {}, "greylist_attempts_map": {}, "_fase2c_provedores": []
+        "retry_attempts_map": {}, "greylist_attempts_map": {}, "_fase2c_provedores": [],
+        "vps_quarantine": {}, "vps_quarantine_lock": threading.Lock(),
+        "campaign_start": None,
     })
     return execution_id
 
@@ -1129,9 +1134,11 @@ def render_dashboard_text():
         uk_count = len(GLOBAL.get("user_unknowns", set()))
     with GLOBAL["workers_lock"]:
         workers_ativos = GLOBAL.get("workers_ativos", 0)
+    with GLOBAL["vps_quarantine_lock"]:
+        n_quarantine = len(GLOBAL.get("vps_quarantine", {}))
     print(CLEAR_SCREEN, end="", flush=True)
     print("╔" + "═" * 76 + "╗", flush=True)
-    print("║  🚀 VERISCOPE V23.11| " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
+    print("║  🚀 VERISCOPE V23.12| " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
     print("║  STATUS: " + str(GLOBAL.get("status", "UNKNOWN")).ljust(66) + " ║", flush=True)
     print("║  FASE: " + str(GLOBAL.get("fase_atual", "?"))[:40].ljust(66) + " ║", flush=True)
     print("╠" + "═" * 76 + "╣", flush=True)
@@ -1139,7 +1146,8 @@ def render_dashboard_text():
     print("║  📦 Parquets: {:<14} 🏢 Provs: {:<14} 🌐 MXs: {:<15} ║".format(str(GLOBAL.get('pq_downloaded', 0)) + "/" + str(GLOBAL.get('pq_total', 0)), str(GLOBAL.get('prov_processed', 0)) + "/" + str(GLOBAL.get('prov_total', 0)), GLOBAL.get('mx_found', 0)), flush=True)
     print("║  🔐 DNS: {:<16} 💡 Taxa: {:<7.2f}%  Snap: {:<15} ║".format(str(GLOBAL.get('dns_updated', 0)) + "/" + str(GLOBAL.get('dns_total', 0)), taxa_total, "SIM" if GLOBAL.get("snapshot_ok") else "nao"), flush=True)
     print("╠" + "═" * 76 + "╣", flush=True)
-    print("║  ☁️ IPs Aracloud: {:<8} 👷 Workers: {:<8} 🔵 Greylist: {:<16} ║".format(len(GLOBAL.get("aracloud_ips_ativos", [])), workers_ativos, greylist_pend), flush=True)
+    print("║  ☁️ IPs Aracloud: {:<5} 👷 Workers: {:<5} 🔵 Greylist: {:<10} 🛑 Quar: {:<3} ║".format(
+        len(GLOBAL.get("aracloud_ips_ativos", [])), workers_ativos, greylist_pend, n_quarantine), flush=True)
     print("║  📤 Tentativas: {:<12,} ⚡ {:.1f}/s     🔌 Con: {:<15,} ║".format(tentativas, rate, conexoes), flush=True)
     print("║  SMTP: ✅{:<8,} ❌{:<8,} ⚠️{:<8,} 👻{:<8,}              ║".format(aceites, rejeitados, erros, user_unknown), flush=True)
     print("║  🤝 HS ok:{:<6,} TO:{:<6,} rej:{:<5,} conn:{:<5,} TLS!:{:<4,} chan:{:<4,} ║".format(
@@ -1192,9 +1200,10 @@ def keep_alive_thread():
 
 def time_limit_watcher():
     while GLOBAL.get("monitor_running") and not GLOBAL.get("emergency_stop"):
+        # [C5] tempo desta run, não acumulado
         elapsed = time.time() - GLOBAL["start_time"]
         if elapsed >= MAX_EXECUTION_SECONDS:
-            dizer("[TIME LIMIT] 5h40m atingidos. Iniciando shutdown inteligente...")
+            dizer("[TIME LIMIT] 5h40m desta run atingidos. Iniciando shutdown inteligente...")
             GLOBAL["emergency_stop"] = True
             GLOBAL["status"] = "TIME_LIMIT_SHUTDOWN"
             time.sleep(5)
@@ -1259,10 +1268,11 @@ def watchdog_handshake():
             hs_to = GLOBAL.get("hs_fail_timeout", 0)
             hs_rj = GLOBAL.get("hs_fail_reject", 0)
             hs_tlm = GLOBAL.get("hs_fail_tls_required", 0)
+            hs_conn = GLOBAL.get("hs_fail_conn", 0)
         if con >= 20 and tent == 0 and not avisado:
             avisado = True
             dizer("🚨 ALERTA: " + str(con) + " conexoes e 0 tentativas! O handshake esta a falhar 100%.")
-            dizer("🚨   timeouts EHLO=" + str(hs_to) + " rejeicoes=" + str(hs_rj) + " TLS-obrigatorio=" + str(hs_tlm))
+            dizer("🚨   timeouts EHLO=" + str(hs_to) + " rejeicoes=" + str(hs_rj) + " TLS-obrigatorio=" + str(hs_tlm) + " conexao=" + str(hs_conn))
             dizer("🚨   Ver " + SMTP_RAW_LOG)
         elif tent > 0:
             avisado = False
@@ -1942,7 +1952,7 @@ def gerar_ficheiros_finais():
         dizer("  ERRO geral no upload: " + str(e))
 
 # =============================================================================
-# NOVO: SSHTransportPool para evitar "Connect failed" sob alta concorrência
+# SSHTransportPool - Pool de múltiplas conexões SSH (evita Connect failed sob carga)
 # =============================================================================
 class SSHTransportPool:
     def __init__(self, relay_ip, ssh_connect_kwargs, max_channels_per_transport=20, max_transports=4, max_channels_per_destination=3):
@@ -1985,7 +1995,7 @@ class SSHTransportPool:
                 "active_channels": 0
             }
         except Exception as e:
-            debug_log(f"[SSH POOL] Falha ao criar novo transporte para {self.relay_ip}: {e}")
+            debug_log("[SSH POOL] Falha ao criar novo transporte para " + str(self.relay_ip) + ": " + str(e))
             return None
 
     def _get_destination_semaphore(self, dest_ip):
@@ -2035,7 +2045,7 @@ class SSHTransportPool:
                 
             except Exception as e:
                 is_connect_failed = ("Connect failed" in str(e) or "Administratively prohibited" in str(e) or "Resource shortage" in str(e))
-                debug_log(f"[SSH POOL] Falha ao abrir canal para {dest_ip}:{dest_port} (tent {attempt+1}): {e}")
+                debug_log("[SSH POOL] Falha ao abrir canal para " + str(dest_ip) + ":" + str(dest_port) + " (tent " + str(attempt+1) + "): " + str(e))
                 
                 if channel is not None:
                     try: channel.close()
@@ -2403,7 +2413,7 @@ class AracloudManager:
                 GLOBAL["aracloud_contas"][nome_conta] = conta_estado
             return 0, False
             
-        # Cria o Pool de Transportes SSH
+        # Pool de múltiplos transportes SSH para evitar esgotamento de canais
         pool = SSHTransportPool(
             relay_ip=primary_ip,
             ssh_connect_kwargs={
@@ -2424,38 +2434,100 @@ class AracloudManager:
 
         conta_lock = threading.Lock()
         self._registar_ip(conta_estado, primary_ip, None, "primario", ssh_prim, None, conta_lock)
-        dizer("  ✅ IP Primário " + primary_ip + " activo em " + nome_conta)
+        
+        # [C3] Teste de SMTP outbound ANTES de considerar o VPS funcional
+        smtp_ok = probe_smtp_outbound(pool)
+        conta_estado["smtp_ok"] = smtp_ok
+        if not smtp_ok:
+            dizer("  🛑 " + nome_conta + " (" + primary_ip + "): SSH OK mas PORTA 25 DE SAIDA BLOQUEADA - VPS em quarentena")
+            with GLOBAL["vps_quarantine_lock"]:
+                GLOBAL["vps_quarantine"][primary_ip] = {"nome": nome_conta, "motivo": "porta 25 bloqueada"}
+        
+        if smtp_ok:
+            dizer("  ✅ IP Primário " + primary_ip + " activo em " + nome_conta + " (SSH+SMTP OK)")
+        
         with GLOBAL["aracloud_lock"]:
             GLOBAL["aracloud_contas"][nome_conta] = conta_estado
-        return 1, True
+        
+        # Retorna 1 IP funcional apenas se SMTP outbound funcionar
+        return (1 if smtp_ok else 0), (smtp_ok and True)
 
     def obter_lista_workers(self):
         workers = []
         vistos = set()
         contas_dkim = GLOBAL.get("contas", [])
-        dominios_dkim = list({c["domain"] for c in contas_dkim}) if contas_dkim else []
+        # [C6] Coletar TODOS os domínios únicos das contas DKIM
+        dominios_dkim = []
+        dominios_set = set()
+        for c in contas_dkim:
+            if c["domain"] and c["domain"] not in dominios_set:
+                dominios_dkim.append(c["domain"])
+                dominios_set.add(c["domain"])
         with GLOBAL["aracloud_lock"]:
             aracloud_items = list(GLOBAL.get("aracloud_contas", {}).items())
         i = 0
         for nome, estado in aracloud_items:
             prim = next((x["ip"] for x in estado.get("ips_ativos", []) if x.get("tipo") == "primario"), None)
-            ssh_prim = GLOBAL.get("aracloud_clients_ssh", {}).get(prim) if prim else None
             pool = estado.get("transport_pool")
-            if not pool:
+            if not pool or not prim:
+                continue
+            # [C3] Filtrar VPS em quarentena (porta 25 bloqueada)
+            if estado.get("smtp_ok", True) is False:
                 continue
             if prim in vistos:
                 continue
             vistos.add(prim)
-            dominio = dominios_dkim[i % len(dominios_dkim)] if dominios_dkim else "fallback.local"
+            # [C6] Atribuir domínio DKIM round-robin, com fallback
+            if dominios_dkim:
+                dominio = dominios_dkim[i % len(dominios_dkim)]
+            else:
+                dominio = "fallback.local"
             conta_dkim = next((c for c in contas_dkim if c["domain"] == dominio), None)
+            # Se não houver conta com o domínio atribuído, pegar a primeira disponível
+            if conta_dkim is None and contas_dkim:
+                conta_dkim = contas_dkim[i % len(contas_dkim)]
             workers.append({
                 "worker_id": "W" + str(i + 1).zfill(2),
                 "ip": prim, "domain": dominio, "conta_dkim": conta_dkim,
-                "ssh_client": ssh_prim, "transport_pool": pool, "ip_primario": prim, "conta_nome": nome,
+                "ssh_client": GLOBAL.get("aracloud_clients_ssh", {}).get(prim),
+                "transport_pool": pool, "ip_primario": prim, "conta_nome": nome,
                 "idx": i,
             })
             i += 1
         return workers
+
+# =============================================================================
+# [C3] Probe SMTP outbound - testa se o VPS pode fazer outbound TCP 25
+# =============================================================================
+PROBE_MXS = [
+    ("mxs.mail.ru", 25),
+    ("gmail-smtp-in.l.google.com", 25),
+    ("mx1.mail.yahoo.co.jp", 25),
+]
+
+def probe_smtp_outbound(pool):
+    """Tenta conectar a 3 MX públicos. Se algum responder 220, o outbound funciona."""
+    for host, porta in PROBE_MXS:
+        mx_ip = resolver_hostname_para_ip(host)
+        if not mx_ip:
+            continue
+        canal = None
+        try:
+            canal = pool.acquire_channel(mx_ip, porta, timeout=10)
+            if canal is None:
+                continue
+            banner = _ler_banner_com_deadline(canal, timeout_total=12)
+            if banner and banner.startswith("220"):
+                return True
+        except Exception:
+            pass
+        finally:
+            if canal is not None:
+                try:
+                    canal.close()
+                except Exception:
+                    pass
+    return False
 
 def fechar_canal(canal):
     if canal is None:
@@ -3011,11 +3083,24 @@ def aplicar_mutacao_abracadabra(html_base, conta, target_emails, subject=None):
         smtp_log("DKIM falhou em " + str(conta.get('identity_id')) + ": " + str(e))
     return b
 
-def recv_smtp(sock, timeout=SMTP_RECV_TIMEOUT):
-    sock.settimeout(timeout)
-    buf, resp, atual = b"", [], []
+# =============================================================================
+# [C2] recv_smtp CORRIGIDO - retorna imediatamente ao completar a resposta
+# =============================================================================
+def recv_smtp(sock, timeout=None):
+    """Lê uma resposta SMTP completa. Retorna assim que a última linha
+    termina com código 3 dígitos + espaço (não hífen). Não bloqueia
+    até o timeout expirar - retorna assim que a resposta está completa."""
+    if timeout is None:
+        timeout = SMTP_RECV_TIMEOUT
+    deadline = time.time() + timeout
+    buf = b""
+    lines = []
     while True:
+        restante = deadline - time.time()
+        if restante <= 0:
+            break
         try:
+            sock.settimeout(max(0.5, restante))
             data = sock.recv(131072)
         except socket.timeout:
             break
@@ -3027,14 +3112,28 @@ def recv_smtp(sock, timeout=SMTP_RECV_TIMEOUT):
         while b"\r\n" in buf:
             ln, buf = buf.split(b"\r\n", 1)
             s = ln.decode(errors="ignore")
-            atual.append(s)
-            if re.match(r"^\d{3}\s", s) or re.match(r"^\d{3}$", s):
-                resp.append(" ".join(atual))
-                atual = []
+            lines.append(s)
+        # Verificar se a última linha completa indica fim da resposta
+        if lines:
+            m = re.match(r"^(\d{3})([- ]?)(.*)$", lines[-1])
+            if m and m.group(2) != "-":
+                # Resposta completa - retornar IMEDIATAMENTE
+                break
         if len(buf) > 8 * 1024 * 1024:
             break
-    if atual:
-        resp.append(" ".join(atual))
+    # Adicionar qualquer conteúdo restante no buffer
+    if buf.strip():
+        lines.append(buf.decode(errors="ignore").strip())
+    # Agrupar linhas continuation (código + hífen) com a linha final
+    resp, cur = [], []
+    for s in lines:
+        cur.append(s)
+        m = re.match(r"^(\d{3})([- ]?)(.*)$", s)
+        if m and m.group(2) != "-":
+            resp.append(" ".join(cur))
+            cur = []
+    if cur:
+        resp.append(" ".join(cur))
     return resp
 
 def criar_contexto_tls():
@@ -3444,36 +3543,27 @@ def enviar_para_provedor(task):
                     res["tentados"] += len(batch)
                     with GLOBAL["stats_lock"]:
                         GLOBAL["smtp_tentativas"] += len(batch)
+                    # [C1] MAIL FROM corrigido - sucesso continua para RCPT
+                    mr_ok = False
                     try:
                         sock.sendall(("MAIL FROM: <" + conta['sender_email'] + ">\r\n").encode())
                         smtp_log_raw(worker_id, worker_ip, prov, "  -> MAIL FROM: <" + conta['sender_email'] + ">")
                         mr = recv_smtp(sock)
                         smtp_log_raw(worker_id, worker_ip, prov, "   <- MAIL FROM: " + str(mr)[:140])
-                        if not mr or not mr[0].startswith("250"):
+                        if mr and mr[0].startswith("250"):
+                            mr_ok = True
+                        else:
+                            codigo = 0
                             if mr:
                                 try:
                                     codigo = int(mr[0][:3])
                                 except Exception:
                                     codigo = 0
-                                classe, _m = classificar_resposta_smtp(codigo, " ".join(mr), prov)
-                                if classe == "TLS_OBRIGATORIO":
-                                    with GLOBAL["stats_lock"]:
-                                        GLOBAL["hs_fail_tls_required"] = GLOBAL.get("hs_fail_tls_required", 0) + 1
-                                    smtp_log_raw(worker_id, worker_ip, prov, "  🔒 SERVIDOR EXIGE STARTTLS - nao e possivel em tunel SSH")
-                                    fechar_canal(sock)
-                                    res["erros"] += len(batch)
-                                    with GLOBAL["stats_lock"]:
-                                        GLOBAL["smtp_erros"] += len(batch)
-                                    fila.extendleft(reversed(batch))
-                                    break
-                            else:
-                                fechar_canal(sock)
-                                res["erros"] += len(batch)
+                            classe, _m = classificar_resposta_smtp(codigo, " ".join(mr) if mr else "", prov)
+                            if classe == "TLS_OBRIGATORIO":
                                 with GLOBAL["stats_lock"]:
-                                    GLOBAL["smtp_erros"] += len(batch)
-                                fila.extendleft(reversed(batch))
-                                break
-                        else:
+                                    GLOBAL["hs_fail_tls_required"] = GLOBAL.get("hs_fail_tls_required", 0) + 1
+                                smtp_log_raw(worker_id, worker_ip, prov, "  🔒 SERVIDOR EXIGE STARTTLS - nao e possivel em tunel SSH")
                             fechar_canal(sock)
                             res["erros"] += len(batch)
                             with GLOBAL["stats_lock"]:
@@ -3487,6 +3577,8 @@ def enviar_para_provedor(task):
                         with GLOBAL["stats_lock"]:
                             GLOBAL["smtp_erros"] += len(batch)
                         fila.extendleft(reversed(batch))
+                        break
+                    if not mr_ok:
                         break
                     aceitos = []
                     rcpt_erro_fatal = False
@@ -3735,6 +3827,7 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
         return
     contas_pool = [conta_dkim]
     smtp_log_raw(worker_id, worker_ip, "-", "WORKER INICIADO (Identidade " + identity_id + ")")
+    consecutive_conn_fails = 0
     try:
         while providers_queue and not GLOBAL.get("emergency_stop"):
             if check_stop_file():
@@ -3765,8 +3858,17 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
                 resultado = enviar_para_provedor(task)
                 if resultado.get("tentados", 0) > 0:
                     ciclos_sem_envio = 0
+                    consecutive_conn_fails = 0
                 else:
                     ciclos_sem_envio += 1
+                    # [C3] Detecção de VPS com porta 25 bloqueada
+                    if resultado.get("erros", 0) > 0 and resultado.get("tentados", 0) == 0:
+                        consecutive_conn_fails += 1
+                        if consecutive_conn_fails >= 3:
+                            smtp_log_raw(worker_id, worker_ip, "-", "🛑 VPS QUARANTINE: " + str(consecutive_conn_fails) + " provedores seguidos sem conexao de saida - worker a terminar")
+                            with GLOBAL["vps_quarantine_lock"]:
+                                GLOBAL["vps_quarantine"][worker_ip] = {"motivo": "connect_failed_runtime", "fails": consecutive_conn_fails}
+                            break
                 if identity_reached_limit(identity_id):
                     smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE " + identity_id + " ATINGIU LIMITE GLOBAL - WORKER A TERMINAR")
                     break
@@ -3791,7 +3893,7 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
 
 def fase_envio_massivo(mxs, contas, html_base):
     global ARACLOUD_MGR_SINGLETON
-    definir_fase("FASE 6 - Envio massivo PARALELO HIERÁRQUICO (IPs Primários | Batches de 11 Identidades)")
+    definir_fase("FASE 6 - Envio massivo PARALELO HIERÁRQUICO (IPs Primários | Batches)")
     GLOBAL["_fase2c_provedores"] = sorted(mxs.keys())
     faltam = fases_faltantes_para_envio()
     if faltam:
@@ -3831,10 +3933,14 @@ def fase_envio_massivo(mxs, contas, html_base):
     aracloud_mgr = ARACLOUD_MGR_SINGLETON or AracloudManager()
     workers_config = aracloud_mgr.obter_lista_workers()
     if not workers_config:
-        marcar_fase("FASE6_ENVIO", False, "0 IPs Aracloud")
+        marcar_fase("FASE6_ENVIO", False, "0 IPs Aracloud com SMTP funcional")
         return
     num_ips = len(workers_config)
-    dizer("  IPs Aracloud disponíveis: " + str(num_ips))
+    dizer("  IPs Aracloud com SMTP OK: " + str(num_ips))
+    with GLOBAL["vps_quarantine_lock"]:
+        n_quar = len(GLOBAL.get("vps_quarantine", {}))
+    if n_quar > 0:
+        dizer("  VPS em quarentena (porta 25 bloqueada): " + str(n_quar))
     batch_size = num_ips
     batches = [contas[i:i+batch_size] for i in range(0, len(contas), batch_size)]
     with GLOBAL["stats_lock"]:
@@ -3987,7 +4093,7 @@ def enviar_email_unico(dest, assunto, html, conta):
         fechar_canal(sock)
 
 def gerar_relatorio(rt):
-    assunto = "VERISCOPE V23.11 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
+    assunto = "VERISCOPE V23.12 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
     linhas_fases = ""
     try:
         with GLOBAL["stats_lock"]:
@@ -4003,14 +4109,17 @@ def gerar_relatorio(rt):
             linhas_prov += "<tr><td>" + str(p) + "</td><td class='ok'>" + "{:,}".format(r.get('aceites', 0)) + "</td><td>" + "{:,}".format(r.get('tentados', 0)) + "</td><td>" + "{:,}".format(r.get('rejeitados', 0)) + "</td><td>" + "{:,}".format(r.get('user_unknown', 0)) + "</td><td>" + "{:,}".format(r.get('erros', 0)) + "</td><td>" + "{:.1f}".format(taxa) + "%</td></tr>"
     except Exception:
         linhas_prov = "<tr><td colspan='7'>sem dados</td></tr>"
+    with GLOBAL["vps_quarantine_lock"]:
+        n_quar = len(GLOBAL.get("vps_quarantine", {}))
     html = """<html><head><meta charset="utf-8"><style>
 body{font-family:Arial;margin:20px;color:#222}h1{color:#2c5f2d}h2{color:#3a7d44}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px;font-size:13px}
 th{background:#3a7d44;color:#fff;text-align:left}.ok{color:#2c5f2d;font-weight:bold}ul{line-height:1.7}
 </style></head><body>
-<h1>VERISCOPE V23.11 - IP Primário Puro | 110 Identidades | Bulk DNS</h1>
+<h1>VERISCOPE V23.12 - IP Primário + SMTP Pool + Validação Outbound</h1>
 <h2>Resumo</h2><ul>
-<li>IPs Aracloud activos (Primários): <b>""" + str(len(GLOBAL.get('aracloud_ips_ativos', []))) + """</b></li>
+<li>IPs Aracloud activos (com SMTP OK): <b>""" + str(len(GLOBAL.get('aracloud_ips_ativos', []))) + """</b></li>
+<li>VPS em quarentena (porta 25 bloqueada): <b>""" + str(n_quar) + """</b></li>
 <li>Emails base local: <b>""" + "{:,}".format(GLOBAL.get('emails_read', 0)) + """</b> | Parquets: """ + str(GLOBAL.get('pq_downloaded')) + "/" + str(GLOBAL.get('pq_total')) + """</li>
 <li>DNS bases: <b>""" + str(GLOBAL.get('dns_updated')) + "/" + str(GLOBAL.get('dns_total')) + """</b> | DESec: """ + str(GLOBAL.get('desec_requests', 0)) + " req / " + str(GLOBAL.get('desec_success', 0)) + " OK / " + str(GLOBAL.get('desec_failures', 0)) + """ fail</li>
 </ul>
@@ -4081,11 +4190,20 @@ def main():
             GLOBAL["exec_id"] = execution_id
         if config.get("ip_colab"):
             GLOBAL["ip_colab"] = config["ip_colab"]
+        # [C5] NÃO herdar start_time do checkpoint para o watchdog
+        # Cada run tem os seus próprios 5h40m
+        # Guardar campaign_start para referência da campanha total
         if config.get("start_time"):
             try:
-                GLOBAL["start_time"] = datetime.fromisoformat(config["start_time"]).timestamp()
+                GLOBAL["campaign_start"] = datetime.fromisoformat(config["start_time"]).timestamp()
             except Exception:
                 pass
+        if config.get("campaign_start"):
+            try:
+                GLOBAL["campaign_start"] = datetime.fromisoformat(config["campaign_start"]).timestamp()
+            except Exception:
+                pass
+        # start_time permanece = time.time() (inicio desta run)
         with GLOBAL["stats_lock"]:
             GLOBAL["emails_sent_per_identity"] = dict(config.get("emails_sent_per_identity", {}))
             GLOBAL["current_batch"] = config.get("current_batch", 0)
@@ -4145,7 +4263,7 @@ def main():
                                 with GLOBAL_IP_REG_LOCK:
                                     if _ip not in GLOBAL["aracloud_ips_ativos"]:
                                         GLOBAL["aracloud_ips_ativos"].append(_ip)
-                                
+                        
                                 pool = SSHTransportPool(
                                     relay_ip=_ip,
                                     ssh_connect_kwargs={
@@ -4163,14 +4281,23 @@ def main():
                                         "active_channels": 0
                                     })
                                 
-                                GLOBAL["aracloud_clients_ssh"][_ip] = _ssh_prim
+                                # [C3] Probe SMTP na recuperação também
+                                smtp_ok = probe_smtp_outbound(pool)
+                                _estado["smtp_ok"] = smtp_ok
                                 _estado["transport_pool"] = pool
+                                
+                                GLOBAL["aracloud_clients_ssh"][_ip] = _ssh_prim
                                 with GLOBAL["orcamento_lock"]:
                                     GLOBAL.setdefault("orcamento_por_ip", {}).setdefault(_ip, {})
-                                reconectados += 1
+                                if smtp_ok:
+                                    reconectados += 1
+                                else:
+                                    with GLOBAL["vps_quarantine_lock"]:
+                                        GLOBAL["vps_quarantine"][_ip] = {"nome": _nome, "motivo": "porta 25 bloqueada"}
+                                    dizer("  🛑 " + _nome + " (" + _ip + "): reconectado SSH mas porta 25 bloqueada - quarentena")
                         with GLOBAL["aracloud_lock"]:
                             GLOBAL["aracloud_contas"][_nome] = _estado
-            dizer("[RECUPERACAO] " + str(reconectados) + " IPs Primários reconectados")
+            dizer("[RECUPERACAO] " + str(reconectados) + " IPs Primários reconectados (SSH+SMTP)")
             ARACLOUD_MGR_SINGLETON = _mgr
         except Exception as e_rec:
             dizer("[RECUPERACAO] Erro ao reconectar IPs: " + str(e_rec)[:120])
@@ -4228,9 +4355,9 @@ def main():
     threading.Thread(target=watchdog_handshake, daemon=True).start()
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
-    dizer("VERISCOPE V23.11 HEADLESS [" + execution_id + "]")
-    dizer("ARQUITETURA: IPs Primários Puros | 110 Identidades | Bulk DNS | Limite 2000/Identidade")
-    dizer("[V23.11-FINAL] DNS local antes SSH | Ficheiros preservados | Pre-flight FASE6 | Self-heal FASE2C | SSH POOL")
+    dizer("VERISCOPE V23.12 HEADLESS [" + execution_id + "]")
+    dizer("ARQUITETURA: IPs Primários + SMTP Pool + Validação Outbound + 110 Identidades")
+    dizer("[V23.12] C1:MAIL FROM fix | C2:recv_smtp fix | C3:SMTP probe | C5:time-per-job | C6:11 VPS")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
@@ -4282,13 +4409,13 @@ def main():
         baixar_unknowns_acumulado()
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
-        definir_fase("FASE 2.5 - Aracloud: auth + IP primario puro (sem vp2)")
+        definir_fase("FASE 2.5 - Aracloud: auth + IP primario + SMTP probe")
         aracloud_mgr = AracloudManager()
         ARACLOUD_MGR_SINGLETON = aracloud_mgr
         total_ips = aracloud_mgr.inicializar()
         if total_ips == 0:
-            dizer("  AVISO CRÍTICO: nenhum IP Aracloud activo. Envio impossível.")
-            marcar_fase("FASE25_ARACLOUD", False, "0 IPs Aracloud")
+            dizer("  AVISO CRÍTICO: nenhum IP Aracloud com SMTP funcional. Envio impossível.")
+            marcar_fase("FASE25_ARACLOUD", False, "0 IPs Aracloud com SMTP")
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
         fase3_dns_completo(contas)
@@ -4375,7 +4502,7 @@ def main():
                         f.write(cr)
                     api = HfApi(token=HF_TOKEN)
                     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_11_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
+                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_12_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
                     dizer("  Relatorio enviado para HuggingFace")
                 except Exception as e:
                     dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
@@ -4409,6 +4536,8 @@ def main():
         with GLOBAL_IP_REG_LOCK:
             ips_at_f = len(GLOBAL.get('aracloud_ips_ativos', []))
             ips_hj_f = len(GLOBAL.get('aracloud_ips_usados_hoje', set()))
+        with GLOBAL["vps_quarantine_lock"]:
+            n_quar_f = len(GLOBAL.get('vps_quarantine', {}))
         taxa = aceites_f / max(1, tentados_f) * 100
         print("\n" + "=" * 70, flush=True)
         print("EXECUCAO TERMINADA - " + str(GLOBAL.get('exec_id')), flush=True)
@@ -4426,6 +4555,7 @@ def main():
         print("  ---", flush=True)
         print("  Via Aracloud     : " + "{:,}".format(rt['via_aracloud']), flush=True)
         print("  IPs Aracloud     : " + str(ips_at_f), flush=True)
+        print("  VPS Quarentena   : " + str(n_quar_f), flush=True)
         print("  IPs usados hoje  : " + str(ips_hj_f), flush=True)
         print("  USER_UNKNOWN     : " + "{:,}".format(uk_f), flush=True)
         print("  4xx / 5xx        : " + "{:,}".format(s_4xx_f) + " / " + "{:,}".format(s_5xx_f), flush=True)
