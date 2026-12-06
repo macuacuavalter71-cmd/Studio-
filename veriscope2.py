@@ -1,20 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE V23.13 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
+VERISCOPE V23.12 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DNS
-CORREÇÕES CRÍTICAS V23.13-FIX:
+CORREÇÕES CRÍTICAS V23.12-FIX2 (SMTP + Pool + Circuit Breaker):
 [C1] MAIL FROM: condição invertida corrigida (sucesso agora continua para RCPT)
 [C2] recv_smtp: retorna imediatamente ao completar a resposta (não bloqueia 60s)
 [C3] Gate SMTP outbound: cada VPS é testado para porta 25 antes de virar worker
 [C4] STARTTLS: funciona corretamente após C2 (sem idle de 60s)
 [C5] Time limit por job, não acumulado entre runs
 [C6] 11 VPS ativos (não mais 10) - domínio DKIM com fallback inteligente
-[C7] _ler_banner_com_deadline: consome banners multi-linha correctamente (220- ... 220 ...)
-[C8] flush_banner: limpa buffer residual do socket antes do EHLO
-[C9] Blacklist dinâmica IP×Provedor para 554 SPAM repetitivo
-[C10] Greylisting com backoff adaptativo por provedor (mínimo 300s para onet.pl/amorki.pl)
-[C11] Worker quarantine automático quando 554 SPAM > threshold por provedor
-[C12] Pool SSH com melhor gestão de canais órfãos
+[C7] FIX: Leitura de Banner Multi-linha (Resolve EHLO REJEITADO em provedores como Onet/Amorki)
+[C8] FIX: Circuit Breaker (Impede que workers fiquem presos horas em provedores com 0% de aceite)
+[C9] FIX: Abort imediato em 554 SPAM/BLACKLIST para preservar reputação do IP
 """
 import os
 import sys
@@ -72,7 +69,6 @@ from email.utils import make_msgid, format_datetime
 from collections import defaultdict, deque
 from itertools import islice
 from urllib.parse import urlparse, urlunparse
-
 import requests, dns.resolver, dkim, psutil
 import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
@@ -98,7 +94,6 @@ except Exception:
 CLEAR_SCREEN = "\033[2J\033[H"
 STOP_FILE = "/tmp/veriscope_stop"
 MAX_EXECUTION_SECONDS = 5 * 3600 + 40 * 60
-
 GLOBAL_CONNECTION_SEMAPHORE = threading.Semaphore(300)
 GLOBAL_HF_SEMAPHORE = threading.Semaphore(16)
 GLOBAL_DESEC_SEMAPHORE = threading.Semaphore(4)
@@ -127,7 +122,6 @@ WORKERS_ENVIO = 16000
 WORKERS_SCRAPER = 8000
 WORKERS_PROXY_PIPELINE = 8000
 SNAPSHOT_MAX_WORKERS = 16000
-
 APAGAR_PARQUETS_APOS_USO = True
 USAR_SNAPSHOT_PRIMEIRO = True
 
@@ -158,23 +152,16 @@ MAX_IPS_UNICOS_POR_DIA = 250
 IP_BUDGET_POR_PROVEDOR = 2000
 SSH_CONNECT_TIMEOUT = 15
 SSH_TUNNEL_TIMEOUT = 15
-
-# [C10] Greylisting com delays maiores para provedores polacos
-GREYLIST_DELAY_1 = 300
-GREYLIST_DELAY_2 = 600
+GREYLIST_DELAY_1 = 120
+GREYLIST_DELAY_2 = 240
 GREYLIST_MAX_TENTATIVAS = 3
-
-# [C9] Thresholds para blacklist dinâmica IP×Provedor
-SPAM_554_THRESHOLD = 5
-SPAM_554_COOLDOWN = 1800
-
 RATE_REDUCAO_452 = 0.75
 RATE_INCREM_SUCESSO = 5
 TAXA_SUCESSO_AUMENTAR = 0.90
 MAX_FALHAS_SEGUIDAS_CONTA = 5
-
 ARACLOUD_MGR_SINGLETON = None
 SMTP_RAW_UPLOAD_INTERVAL = 300
+
 VP_VERSION = "vp2-starttls-20261128"
 VP_SCRIPT = r'''
 # Mantido apenas para compatibilidade de estrutura, não é usado na arquitetura de IP primário puro.
@@ -216,20 +203,14 @@ PROVEDORES_66_TESTADOS = {
     "rambler.ru", "love.com", "univision.com", "qip.ru", "21cn.com",
     "docomo.ne.jp", "gaggle.net",
 }
-
 PROVEDORES_USAVEIS = list(PROVEDORES_66_TESTADOS)
-PROVEDORES_GREYLIST = {"seznam.cz", "gmail.com", "i.ua", "amorki.pl", "poczta.onet.pl", "onet.pl", "onet.eu", "op.pl"}
-
-# [C10] Provedores com greylisting agressivo (delays maiores)
-PROVEDORES_GREYLIST_AGRESSIVO = {"amorki.pl", "poczta.onet.pl", "onet.pl", "onet.eu", "op.pl"}
-
+PROVEDORES_GREYLIST = {"seznam.cz", "gmail.com", "i.ua", "amorki.pl", "poczta.onet.pl"}
 PROVEDORES_TRACKING_IP = {"qq.com", "vip.qq.com", "foxmail.com"}
 PROVEDORES_ASIATICOS = {
     "naver.com", "nate.com", "dreamwiz.com", "qq.com", "foxmail.com",
     "vip.qq.com", "yeah.net", "21cn.com", "eyou.com", "docomo.ne.jp",
     "yahoo.co.jp", "pchome.com.tw",
 }
-
 SMOKE_TEST_MX = "gmail-smtp-in.l.google.com"
 
 CAMPAIGN_MAP = {
@@ -271,6 +252,7 @@ SAIDA_UNKNOWN = "/content/user_unknowns_final.csv"
 SAIDA_REJEICAOES = "/content/rejeicoes_finais.csv"
 DESEC_LOG = os.path.join(BASE_LOCAL, "desec_requests.log")
 SMTP_RAW_LOG = os.path.join(LOG_DIR, "smtp_raw.txt")
+
 CP_FASES = os.path.join(BASE_LOCAL, "cp_fases.json")
 CP_PROVEDORES = os.path.join(BASE_LOCAL, "cp_provedores.json")
 CP_POOL = os.path.join(BASE_LOCAL, "cp_pool.json")
@@ -441,7 +423,7 @@ class CheckpointManager:
             with GLOBAL_FILEWRITE_SEMAPHORE:
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(self.states[nome], f, indent=2, ensure_ascii=False)
-            os.replace(tmp, path)
+                os.replace(tmp, path)
             return True
         except Exception as e:
             debug_log("checkpoint salvar " + nome + ": " + str(e))
@@ -624,7 +606,7 @@ def reclamar_provedor(prov):
         if prov in PROVEDOR_EM_USO:
             return False
         PROVEDOR_EM_USO.add(prov)
-    return True
+        return True
 
 def libertar_provedor(prov):
     with PROVEDOR_EM_USO_LOCK:
@@ -670,9 +652,6 @@ def reset_global_state():
         "retry_attempts_map": {}, "greylist_attempts_map": {}, "_fase2c_provedores": [],
         "vps_quarantine": {}, "vps_quarantine_lock": threading.Lock(),
         "campaign_start": None,
-        # [C9] Blacklist dinâmica IP×Provedor para 554 SPAM
-        "spam_554_tracker": {}, "spam_554_lock": threading.Lock(),
-        "spam_554_blacklist": {},
     })
     return execution_id
 
@@ -686,41 +665,6 @@ def identity_reached_limit(identity_id):
     if not identity_id:
         return True
     return get_identity_sent_count(identity_id) >= MAX_EMAILS_POR_IDENTIDADE
-
-# =============================================================================
-# [C9] Blacklist dinâmica IP×Provedor para 554 SPAM
-# =============================================================================
-def registar_spam_554(worker_ip, provedor):
-    """Regista uma rejeição 554 SPAM para um par IP×Provedor.
-    Retorna True se o par foi adicionado à blacklist (threshold atingido)."""
-    with GLOBAL["spam_554_lock"]:
-        chave = (worker_ip, provedor)
-        tracker = GLOBAL["spam_554_tracker"]
-        if chave not in tracker:
-            tracker[chave] = {"count": 0, "first_seen": time.time()}
-        tracker[chave]["count"] += 1
-        tracker[chave]["last_seen"] = time.time()
-        if tracker[chave]["count"] >= SPAM_554_THRESHOLD:
-            GLOBAL["spam_554_blacklist"][chave] = time.time() + SPAM_554_COOLDOWN
-            smtp_log("🛑 SPAM BLACKLIST: IP " + str(worker_ip) + " + provedor " + str(provedor) +
-                     " (" + str(tracker[chave]["count"]) + " rejeições 554) - cooldown " + str(SPAM_554_COOLDOWN) + "s")
-            return True
-    return False
-
-def is_spam_blacklisted(worker_ip, provedor):
-    """Verifica se um par IP×Provedor está na blacklist de SPAM 554."""
-    with GLOBAL["spam_554_lock"]:
-        chave = (worker_ip, provedor)
-        bl = GLOBAL.get("spam_554_blacklist", {})
-        if chave in bl:
-            if time.time() < bl[chave]:
-                return True
-            else:
-                # Cooldown expirado - remover da blacklist
-                del bl[chave]
-                if chave in GLOBAL.get("spam_554_tracker", {}):
-                    GLOBAL["spam_554_tracker"][chave]["count"] = 0
-    return False
 
 class RateController:
     def __init__(self):
@@ -795,11 +739,7 @@ class RateController:
             if tentativa >= GREYLIST_MAX_TENTATIVAS:
                 stats["provedor_stats"].setdefault(provedor, {})["banido_greylist"] = True
                 return False
-            # [C10] Delays maiores para provedores com greylisting agressivo
-            if provedor in PROVEDORES_GREYLIST_AGRESSIVO:
-                delay = GREYLIST_DELAY_1 * 2 if tentativa == 1 else GREYLIST_DELAY_2 * 2
-            else:
-                delay = GREYLIST_DELAY_1 if tentativa == 1 else GREYLIST_DELAY_2
+            delay = GREYLIST_DELAY_1 if tentativa == 1 else GREYLIST_DELAY_2
             stats["greylist_ate"] = time.time() + delay
             return True
 
@@ -830,7 +770,7 @@ def adaptar_batch_size(provedor, resultado):
 def limpar_logs_antigos(preservar_checkpoints=True, preservar_saida=False):
     if os.path.exists(LOG_DIR):
         shutil.rmtree(LOG_DIR, ignore_errors=True)
-    os.makedirs(LOG_DIR, exist_ok=True)
+        os.makedirs(LOG_DIR, exist_ok=True)
     if not preservar_checkpoints:
         if os.path.exists(DIR_EMAILS):
             for f in glob.glob(os.path.join(DIR_EMAILS, "*.txt")):
@@ -1065,7 +1005,7 @@ def fases_faltantes_para_envio():
             ficheiros_ok, disk_ok = validar_fase2c_no_disco(provs)
             if disk_ok:
                 marcar_fase("FASE2C_DOWNLOAD", True,
-                           str(ficheiros_ok) + "/" + str(len(provs)) + " ficheiros no disco (self-heal)")
+                            str(ficheiros_ok) + "/" + str(len(provs)) + " ficheiros no disco (self-heal)")
                 faltam = CHECKPOINT.fases_faltantes(FASES_OBRIGATORIAS_ANTES_ENVIO)
     return faltam
 
@@ -1200,18 +1140,17 @@ def render_dashboard_text():
                     greylist_pend += sum(1 for it in itens if it.get("retry_em", 0) > agora)
         except Exception:
             pass
-    with GLOBAL["aceites_lock"]:
-        aceites_reg_count = len(GLOBAL.get("aceites_emails", set()))
-    with GLOBAL["user_unknowns_lock"]:
-        uk_count = len(GLOBAL.get("user_unknowns", set()))
-    with GLOBAL["workers_lock"]:
-        workers_ativos = GLOBAL.get("workers_ativos", 0)
-    with GLOBAL["vps_quarantine_lock"]:
-        n_quarantine = len(GLOBAL.get("vps_quarantine", {}))
-
+        with GLOBAL["aceites_lock"]:
+            aceites_reg_count = len(GLOBAL.get("aceites_emails", set()))
+        with GLOBAL["user_unknowns_lock"]:
+            uk_count = len(GLOBAL.get("user_unknowns", set()))
+        with GLOBAL["workers_lock"]:
+            workers_ativos = GLOBAL.get("workers_ativos", 0)
+        with GLOBAL["vps_quarantine_lock"]:
+            n_quarantine = len(GLOBAL.get("vps_quarantine", {}))
     print(CLEAR_SCREEN, end="", flush=True)
     print("╔" + "═" * 76 + "╗", flush=True)
-    print("║  🚀 VERISCOPE V23.13| " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
+    print("║  🚀 VERISCOPE V23.12| " + str(MAX_IPS_POR_CONTA) + " IPs/CONTA | " + modo + "  ⏱️ {:02d}:{:02d}:{:02d}  💾 {:<6} ║".format(h, m, s, disco_str), flush=True)
     print("║  STATUS: " + str(GLOBAL.get("status", "UNKNOWN")).ljust(66) + " ║", flush=True)
     print("║  FASE: " + str(GLOBAL.get("fase_atual", "?"))[:40].ljust(66) + " ║", flush=True)
     print("╠" + "═" * 76 + "╣", flush=True)
@@ -1435,7 +1374,6 @@ def testar_tokens_desec():
                     validos.append(res)
     except Exception as e:
         debug_log("testar_tokens_desec: " + str(e))
-
     dizer("Tokens validos: " + str(len(validos)) + "/" + str(len(DESEC_TOKENS_ALL)))
     if not validos:
         marcar_fase("FASE1_TOKENS", False, "nenhum token valido")
@@ -1661,6 +1599,7 @@ def baixar_todos_emails_paralelo(provedores):
     GLOBAL["_fase2c_provedores"] = list(provedores)
     livres = espaco_disco_livre_gb()
     dizer("  Espaco livre em /content: " + "{:.1f}".format(livres) + " GB")
+
     ja_baixados = CHECKPOINT.obter_provedores_baixados()
     ja_baixados_reais = []
     for p in ja_baixados:
@@ -1672,6 +1611,7 @@ def baixar_todos_emails_paralelo(provedores):
     else:
         dizer("  AVISO: Checkpoint diz " + str(len(ja_baixados)) + " baixados mas 0 ficheiros no disco. A re-baixar tudo.")
         ja_baixados_reais = []
+
     todos = listar_ficheiros_repo()
     por_prov = defaultdict(list)
     for f in todos:
@@ -1679,9 +1619,11 @@ def baixar_todos_emails_paralelo(provedores):
             parts = f.split("/")
             if len(parts) >= 2 and parts[1] in provedores:
                 por_prov[parts[1]].append(f)
+
     args = [(p, por_prov[p]) for p in provedores if p in por_prov]
     GLOBAL["pq_total"] = sum(len(v) for v in por_prov.values())
     dizer("  Parquets identificados: " + str(GLOBAL['pq_total']) + " em " + str(len(args)) + " provedores")
+
     emails_recuperados = 0
     for p in ja_baixados_reais:
         path_p = os.path.join(DIR_EMAILS, p + ".txt")
@@ -1697,6 +1639,7 @@ def baixar_todos_emails_paralelo(provedores):
             pass
     if emails_recuperados > 0:
         dizer("  Emails recuperados do disco: " + "{:,}".format(emails_recuperados))
+
     provedores_sem_ficheiro = [p for p in provedores if p not in ja_baixados_reais and p in por_prov]
     raiz_local = None
     if provedores_sem_ficheiro:
@@ -1704,19 +1647,23 @@ def baixar_todos_emails_paralelo(provedores):
         raiz_local = baixar_snapshot_repo()
     else:
         dizer("  Todos os provedores já têm ficheiro. Snapshot não necessário.")
+
     if raiz_local:
         itens_args = [(p, [(rel, os.path.join(raiz_local, rel) if os.path.exists(os.path.join(raiz_local, rel)) else None) for rel in rels]) for p, rels in args if p in provedores_sem_ficheiro]
     else:
         itens_args = [(p, [(rel, None) for rel in rels]) for p, rels in args if p in provedores_sem_ficheiro]
+
     if not itens_args:
         dizer("  Nenhum provedor precisa de processamento.")
         ficheiros_ok, disk_ok = validar_fase2c_no_disco(provedores)
         marcar_fase("FASE2C_DOWNLOAD", disk_ok and ficheiros_ok > 0,
-                   str(ficheiros_ok) + "/" + str(len(provedores)) + " ficheiros")
+                    str(ficheiros_ok) + "/" + str(len(provedores)) + " ficheiros")
         return
+
     if GLOBAL.get("emergency_stop"):
         marcar_fase("FASE2C_DOWNLOAD", False, "paragem de emergencia")
         return
+
     trabalhadores = max(8, min(WORKERS_DOWNLOAD, len(itens_args) or 1, 32))
     with concurrent.futures.ThreadPoolExecutor(max_workers=trabalhadores) as ex:
         futs = [ex.submit(processar_provedor_emails, a) for a in itens_args]
@@ -1727,12 +1674,13 @@ def baixar_todos_emails_paralelo(provedores):
                 debug_log("processar_provedor_emails: " + str(e))
             if GLOBAL.get("emergency_stop"):
                 break
+
     ficheiros_ok, disk_ok = validar_fase2c_no_disco(provedores)
     dizer("  Emails extraidos: " + "{:,}".format(GLOBAL['emails_read']))
     dizer("  Parquets processados: " + str(GLOBAL['pq_downloaded']) + "/" + str(GLOBAL['pq_total']) + " | falhas: " + str(GLOBAL['pq_falhados']))
     dizer("  Ficheiros .txt criados: " + str(ficheiros_ok) + "/" + str(len(provedores)))
     marcar_fase("FASE2C_DOWNLOAD", disk_ok and ficheiros_ok > 0,
-               str(ficheiros_ok) + "/" + str(len(provedores)) + " ficheiros")
+                str(ficheiros_ok) + "/" + str(len(provedores)) + " ficheiros")
 
 def processar_provedor_emails(args):
     prov, itens = args
@@ -1751,6 +1699,7 @@ def processar_provedor_emails(args):
             return prov, n
         except Exception:
             pass
+
     os.makedirs(DIR_EMAILS, exist_ok=True)
     temp_path = path + ".tmp"
     seen = set()
@@ -1841,11 +1790,11 @@ def processar_provedor_emails(args):
         pass
     if total > 0:
         CHECKPOINT.registrar_provedor_baixado(prov, total, ok_pq)
-    with GLOBAL["stats_lock"]:
-        GLOBAL["pq_downloaded"] += ok_pq
-        GLOBAL["pq_falhados"] += falha_pq
-        GLOBAL["prov_processed"] += 1
-        GLOBAL["emails_read"] += total
+        with GLOBAL["stats_lock"]:
+            GLOBAL["pq_downloaded"] += ok_pq
+            GLOBAL["pq_falhados"] += falha_pq
+            GLOBAL["prov_processed"] += 1
+            GLOBAL["emails_read"] += total
     return prov, total
 
 def baixar_unknowns_acumulado():
@@ -1862,6 +1811,7 @@ def baixar_unknowns_acumulado():
             dizer("  USER_UNKNOWNs carregados do disco local: " + "{:,}".format(len(unknowns)))
         except Exception as e:
             dizer("  AVISO: Erro ao ler ficheiro local: " + str(e)[:100])
+
     hf_downloaded = False
     try:
         local = download_hf_com_retry(HF_LOGS_REPO, "blacklists/user_unknowns_acumulado.csv", "dataset")
@@ -1880,6 +1830,7 @@ def baixar_unknowns_acumulado():
                 pass
     except Exception as e:
         dizer("  ℹ️ Ficheiro user_unknowns ainda não existe no HuggingFace (normal na 1ª execução): " + str(e)[:100])
+
     if not unknowns and not hf_downloaded:
         try:
             local2 = hf_hub_download(repo_id=HF_LOGS_REPO, filename="results/user_unknowns_acumulado.csv", repo_type="dataset", token=HF_TOKEN, force_download=True)
@@ -1894,6 +1845,7 @@ def baixar_unknowns_acumulado():
                 dizer("  ✅ Blacklist carregada de results/user_unknowns_acumulado.csv")
         except Exception:
             pass
+
     with GLOBAL["user_unknowns_lock"]:
         GLOBAL["user_unknowns"].update(unknowns)
     total_uk = len(GLOBAL["user_unknowns"])
@@ -2017,9 +1969,6 @@ def gerar_ficheiros_finais():
     except Exception as e:
         dizer("  ERRO geral no upload: " + str(e))
 
-# =============================================================================
-# SSHTransportPool - Pool de múltiplas conexões SSH (evita Connect failed sob carga)
-# =============================================================================
 class SSHTransportPool:
     def __init__(self, relay_ip, ssh_connect_kwargs, max_channels_per_transport=20, max_transports=4, max_channels_per_destination=3):
         self.relay_ip = relay_ip
@@ -2298,7 +2247,7 @@ class AracloudManager:
                     self.network_urls[nome_conta] = nu
                 else:
                     dizer("  ⚠️ " + nome_conta + ": sem endpoint network")
-            return token
+                return token
         except Exception as e:
             debug_log("aracloud auth " + nome_conta + ": " + str(e)[:160])
             return None
@@ -2439,8 +2388,8 @@ class AracloudManager:
             return 0, False
         with GLOBAL["aracloud_lock"]:
             conta_estado = dict(GLOBAL["aracloud_contas"].get(nome_conta, {}) or {})
-        conta_estado["server_id"] = server_id
-        conta_estado["pem_path"] = pem_path
+            conta_estado["server_id"] = server_id
+            conta_estado["pem_path"] = pem_path
         hoje = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if conta_estado.get("data") != hoje:
             conta_estado["total_ips_unicos"] = 0
@@ -2533,9 +2482,6 @@ class AracloudManager:
             i += 1
         return workers
 
-# =============================================================================
-# [C3] Probe SMTP outbound - testa se o VPS pode fazer outbound TCP 25
-# =============================================================================
 PROBE_MXS = [
     ("mxs.mail.ru", 25),
     ("gmail-smtp-in.l.google.com", 25),
@@ -2543,7 +2489,6 @@ PROBE_MXS = [
 ]
 
 def probe_smtp_outbound(pool):
-    """Tenta conectar a 3 MX públicos. Se algum responder 220, o outbound funciona."""
     for host, porta in PROBE_MXS:
         mx_ip = resolver_hostname_para_ip(host)
         if not mx_ip:
@@ -2695,19 +2640,17 @@ class SSLChannelWrapper:
 def _canal_suporta_tls(sock):
     return True
 
-# =============================================================================
-# [C7] CORREÇÃO CRÍTICA: _ler_banner_com_deadline consome banners multi-linha
-# =============================================================================
 def _ler_banner_com_deadline(canal, timeout_total=20):
-    """Lê o banner SMTP completo, incluindo banners multi-linha (220-...\\r\\n220 ...\\r\\n).
-    Consome TODAS as linhas do banner até encontrar a linha final (código + espaço).
-    Isso evita que linhas residuais fiquem no buffer do socket e corrompam o EHLO."""
+    """
+    [C7] CORREÇÃO CRÍTICA: Lê banners SMTP multi-linha corretamente.
+    Anteriormente quebrava no primeiro \r\n, deixando o resto do banner no buffer,
+    o que causava "EHLO REJEITADO" quando o recv_smtp lia o resto do banner em vez da resposta 250.
+    """
     buf = b""
     fim = time.time() + timeout_total
-    lines = []
     while time.time() < fim:
         try:
-            canal.settimeout(max(1.0, fim - time.time()))
+            canal.settimeout(max(0.5, fim - time.time()))
             d = canal.recv(4096)
         except socket.timeout:
             if buf:
@@ -2718,41 +2661,15 @@ def _ler_banner_com_deadline(canal, timeout_total=20):
         if not d:
             break
         buf += d
-        while b"\r\n" in buf:
-            ln, buf = buf.split(b"\r\n", 1)
-            s = ln.decode(errors="ignore")
-            lines.append(s)
-            # Verificar se é a última linha do banner (código 3 dígitos + espaço, não hífen)
-            m = re.match(r"^(\d{3})([- ]?)(.*)$", s)
-            if m and m.group(2) != "-":
-                # Banner completo - retornar imediatamente
-                return " ".join(lines)
-    # Timeout ou erro - retornar o que temos
-    if lines:
-        return " ".join(lines)
+        # Verifica se a resposta SMTP multi-linha terminou
+        lines = buf.split(b"\r\n")
+        if len(lines) >= 2 and lines[-1] == b"":
+            final_line = lines[-2].decode(errors="ignore")
+            # Uma linha final de resposta SMTP tem 3 dígitos seguidos de espaço
+            if len(final_line) >= 4 and final_line[:3].isdigit() and final_line[3] == ' ':
+                break
     txt = buf.decode(errors="ignore").strip()
     return txt if txt else None
-
-# =============================================================================
-# [C8] CORREÇÃO: flush_banner limpa dados residuais do socket antes do EHLO
-# =============================================================================
-def flush_banner(sock, timeout=2.0):
-    """Consome quaisquer dados residuais no buffer do socket antes de enviar EHLO.
-    Isso evita que banners parciais ou respostas antigas corrompam o handshake."""
-    try:
-        old_timeout = sock.gettimeout()
-        sock.settimeout(timeout)
-        while True:
-            try:
-                data = sock.recv(65536)
-                if not data:
-                    break
-            except (socket.timeout, OSError):
-                break
-        if old_timeout is not None:
-            sock.settimeout(old_timeout)
-    except Exception:
-        pass
 
 def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip = worker_ctx.get("ip") if worker_ctx else None
@@ -3093,7 +3010,7 @@ def fase4_esperar_propagacao():
         if GLOBAL.get("emergency_stop"):
             break
         passo = min(10, restante)
-        time.sleep(passo
+        time.sleep(passo)
         restante -= passo
     dizer("  Propagacao concluida")
 
@@ -3152,13 +3069,7 @@ def aplicar_mutacao_abracadabra(html_base, conta, target_emails, subject=None):
         smtp_log("DKIM falhou em " + str(conta.get('identity_id')) + ": " + str(e))
     return b
 
-# =============================================================================
-# [C2] recv_smtp CORRIGIDO - retorna imediatamente ao completar a resposta
-# =============================================================================
 def recv_smtp(sock, timeout=None):
-    """Lê uma resposta SMTP completa. Retorna assim que a última linha
-    termina com código 3 dígitos + espaço (não hífen). Não bloqueia
-    até o timeout expirar - retorna assim que a resposta está completa."""
     if timeout is None:
         timeout = SMTP_RECV_TIMEOUT
     deadline = time.time() + timeout
@@ -3265,8 +3176,6 @@ def classificar_resposta_smtp(smtp_code, smtp_message, provedor):
     if code == 553:
         return "INVALID_DOMAIN", "553 invalid domain"
     if code == 554:
-        if "spam" in msg_low or "suspicion" in msg_low:
-            return "SPAM_554", "554 SPAM rejection"
         return "BLACKLIST", "554 blocked/blacklist"
     if 500 <= code < 600:
         if "starttls" in msg_low:
@@ -3287,7 +3196,7 @@ class RetryQueue:
         if attempts > MAX_RETRY_ATTEMPTS:
             with GLOBAL["stats_lock"]:
                 GLOBAL["smtp_abandonados"] += 1
-            GLOBAL.setdefault("retry_attempts_map", {}).pop((provedor, email), None)
+                GLOBAL.setdefault("retry_attempts_map", {}).pop((provedor, email), None)
             smtp_log("ABANDONADO (max retries): " + email + " para " + provedor)
             return False
         delay = RETRY_BACKOFF_BASE * (RETRY_BACKOFF_MULTIPLIER ** (attempts - 1))
@@ -3313,11 +3222,7 @@ class RetryQueue:
 RETRY_QUEUE = RetryQueue()
 
 def adicionar_greylist(provedor, emails_batch, tentativa):
-    # [C10] Delays adaptativos por provedor
-    if provedor in PROVEDORES_GREYLIST_AGRESSIVO:
-        delay = GREYLIST_DELAY_1 * 2 if tentativa == 1 else GREYLIST_DELAY_2 * 2
-    else:
-        delay = GREYLIST_DELAY_1 if tentativa == 1 else GREYLIST_DELAY_2
+    delay = GREYLIST_DELAY_1 if tentativa == 1 else GREYLIST_DELAY_2
     with GLOBAL["greylist_lock"]:
         if provedor not in GLOBAL["greylist_queue"]:
             GLOBAL["greylist_queue"][provedor] = []
@@ -3343,9 +3248,9 @@ def salvar_checkpoint_smtp():
     try:
         with GLOBAL["stats_lock"]:
             stats = {k: GLOBAL.get(k, 0) for k in
-                    ["smtp_tentativas", "smtp_aceites", "smtp_rejeitados", "smtp_user_unknown", "smtp_erros",
-                     "smtp_conexoes", "smtp_via_proxy", "smtp_via_colab", "smtp_4xx", "smtp_5xx",
-                     "smtp_retries", "smtp_abandonados"]}
+                     ["smtp_tentativas", "smtp_aceites", "smtp_rejeitados", "smtp_user_unknown", "smtp_erros",
+                      "smtp_conexoes", "smtp_via_proxy", "smtp_via_colab", "smtp_4xx", "smtp_5xx",
+                      "smtp_retries", "smtp_abandonados"]}
             aceites_atual = GLOBAL["smtp_aceites"]
         CHECKPOINT.salvar_smtp_stats(stats)
         lock_pp = GLOBAL.setdefault("por_provedor_lock", threading.Lock())
@@ -3363,16 +3268,10 @@ def talvez_salvar_checkpoint():
     if diff >= CHECKPOINT_SAVE_INTERVAL:
         salvar_checkpoint_smtp()
 
-# =============================================================================
-# [C7/C8] handshake_smtp CORRIGIDO com flush de banner
-# =============================================================================
 def handshake_smtp(sock, conta, mx_host, worker_id="---", worker_ip="---", provedor="---"):
     ehlo = ehlo_host_valido(conta, mx_host)
     t0 = time.time()
     try:
-        # [C8] Flush de dados residuais antes de enviar EHLO
-        flush_banner(sock, timeout=2.0)
-
         cmd = "EHLO " + ehlo + "\r\n"
         sock.sendall(cmd.encode())
         smtp_log_raw(worker_id, worker_ip, provedor, "  -> " + cmd.strip())
@@ -3492,10 +3391,6 @@ def enviar_para_provedor(task):
             if orc_ip.get(prov, 0) >= IP_BUDGET_POR_PROVEDOR:
                 smtp_log_raw(worker_id, worker_ip, prov, "ORCAMENTO ESGOTADO (" + str(IP_BUDGET_POR_PROVEDOR) + ") - a saltar")
                 return res
-    # [C9] Verificar blacklist SPAM 554
-    if worker_ip != "---" and is_spam_blacklisted(worker_ip, prov):
-        smtp_log_raw(worker_id, worker_ip, prov, "🛑 SPAM BLACKLIST ACTIVO para " + prov + " - a saltar")
-        return res
     total_linhas = 0
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -3532,14 +3427,19 @@ def enviar_para_provedor(task):
         debug_log("saltar offset " + prov + ": " + str(e))
     conta_idx = random.randint(0, max(0, len(contas_pool) - 1))
     meta_janela = max(50, META_ACEITES_POR_PROVEDOR // max(1, len(GLOBAL.get("workers", [1]))))
+    
+    prover_abort = False
     try:
-        while res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop"):
+        while res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop") and not prover_abort:
             if check_stop_file():
                 break
-            # [C9] Verificar blacklist SPAM 554 durante o loop
-            if worker_ip != "---" and is_spam_blacklisted(worker_ip, prov):
-                smtp_log_raw(worker_id, worker_ip, prov, "🛑 SPAM BLACKLIST ACTIVO (mid-loop) - a parar janela")
+            
+            # [C8] Circuit Breaker: Se a taxa de aceitação for muito baixa após 200 tentativas, aborta o provedor
+            if res["tentados"] > 200 and (res["aceites"] / max(1, res["tentados"])) < 0.01:
+                smtp_log_raw(worker_id, worker_ip, prov, "🛑 CIRCUIT BREAKER: Taxa de aceite muito baixa (" + str(res["aceites"]) + "/" + str(res["tentados"]) + "). A saltar provedor.")
+                prover_abort = True
                 break
+
             conta = contas_pool[conta_idx % len(contas_pool)]
             identity_id = conta.get("identity_id", "unknown")
             sent_identity = get_identity_sent_count(identity_id)
@@ -3568,8 +3468,8 @@ def enviar_para_provedor(task):
             for retry_email, retry_prov, retry_attempts in RETRY_QUEUE.obter_prontos(max_items=200):
                 if retry_prov == prov and retry_email not in janela:
                     janela.append(retry_email)
-            with GLOBAL["stats_lock"]:
-                GLOBAL.setdefault("retry_attempts_map", {})[(prov, retry_email)] = retry_attempts
+                with GLOBAL["stats_lock"]:
+                    GLOBAL.setdefault("retry_attempts_map", {})[(prov, retry_email)] = retry_attempts
             for g_item in obter_greylist_prontos(prov, max_items=200):
                 if g_item["email"] not in janela:
                     janela.append(g_item["email"])
@@ -3577,12 +3477,8 @@ def enviar_para_provedor(task):
                 break
             random.shuffle(janela)
             fila = deque(janela)
-            while fila and res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop"):
+            while fila and res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop") and not prover_abort:
                 if check_stop_file():
-                    break
-                # [C9] Verificar blacklist SPAM 554 durante o loop interno
-                if worker_ip != "---" and is_spam_blacklisted(worker_ip, prov):
-                    smtp_log_raw(worker_id, worker_ip, prov, "🛑 SPAM BLACKLIST ACTIVO (inner-loop) - a parar fila")
                     break
                 conta = contas_pool[conta_idx % len(contas_pool)]
                 identity_id = conta.get("identity_id", "unknown")
@@ -3615,7 +3511,7 @@ def enviar_para_provedor(task):
                     fechar_canal(sock)
                     continue
                 enviados_conta = 0
-                while (enviados_conta < MAX_EMAILS_POR_IDENTIDADE and fila and res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop")):
+                while (enviados_conta < MAX_EMAILS_POR_IDENTIDADE and fila and res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop") and not prover_abort):
                     if check_stop_file():
                         break
                     sent_identity = get_identity_sent_count(identity_id)
@@ -3636,6 +3532,7 @@ def enviar_para_provedor(task):
                     res["tentados"] += len(batch)
                     with GLOBAL["stats_lock"]:
                         GLOBAL["smtp_tentativas"] += len(batch)
+                    
                     mr_ok = False
                     try:
                         sock.sendall(("MAIL FROM: <" + conta['sender_email'] + ">\r\n").encode())
@@ -3672,13 +3569,13 @@ def enviar_para_provedor(task):
                         break
                     if not mr_ok:
                         break
+                    
                     aceitos = []
                     rcpt_erro_fatal = False
                     greylist_batch = []
                     too_many_detectado = False
-                    spam_554_count = 0
                     for em in batch:
-                        if GLOBAL.get("emergency_stop"):
+                        if GLOBAL.get("emergency_stop") or prover_abort:
                             break
                         inicio_req = time.time()
                         try:
@@ -3727,27 +3624,20 @@ def enviar_para_provedor(task):
                                         with GLOBAL["stats_lock"]:
                                             prev_att = GLOBAL.setdefault("retry_attempts_map", {}).get((prov, em), 0)
                                         RETRY_QUEUE.adicionar(em, prov, attempts=prev_att + 1)
-                                    elif classe == "SPAM_554":
-                                        # [C9] Rejeição 554 SPAM - rastrear para blacklist
+                                    elif classe in ("BLACKLIST", "REPUTACAO"):
                                         res["smtp_5xx"] += 1
                                         with GLOBAL["stats_lock"]:
                                             GLOBAL["smtp_5xx"] += 1
-                                        spam_554_count += 1
-                                        smtp_log_raw(worker_id, worker_ip, prov, "🛑 SPAM 554 - IP " + str(worker_ip) + " rejeitado por " + prov)
-                                        registrar_rejeicao(em, prov, smtp_code, smtp_message)
-                                        res["rejeitados"] += 1
-                                        with GLOBAL["stats_lock"]:
-                                            GLOBAL["smtp_rejeitados"] += 1
-                                    elif classe == "BLACKLIST":
-                                        res["smtp_5xx"] += 1
-                                        with GLOBAL["stats_lock"]:
-                                            GLOBAL["smtp_5xx"] += 1
-                                        smtp_log_raw(worker_id, worker_ip, prov, "🛑 BLACKLIST (554) - IP " + str(worker_ip) + " marcado para rotação")
+                                        smtp_log_raw(worker_id, worker_ip, prov, "🛑 BLACKLIST/SPAM (554) - IP " + str(worker_ip) + " bloqueado pelo provedor")
                                         GLOBAL["spf_sujo"] = True
                                         registrar_rejeicao(em, prov, smtp_code, smtp_message)
                                         res["rejeitados"] += 1
                                         with GLOBAL["stats_lock"]:
                                             GLOBAL["smtp_rejeitados"] += 1
+                                        # [C9] Aborta imediatamente para não queimar o IP e a lista
+                                        rcpt_erro_fatal = True
+                                        prover_abort = True
+                                        break
                                     elif classe == "INVALID_DOMAIN":
                                         res["smtp_5xx"] += 1
                                         with GLOBAL["stats_lock"]:
@@ -3777,42 +3667,40 @@ def enviar_para_provedor(task):
                                 GLOBAL["smtp_erros"] += 1
                             rcpt_erro_fatal = True
                             break
-
-                    # [C9] Registar rejeições 554 SPAM para blacklist dinâmica
-                    if spam_554_count > 0 and worker_ip != "---":
-                        for _ in range(spam_554_count):
-                            blacklisted = registar_spam_554(worker_ip, prov)
-                            if blacklisted:
-                                smtp_log_raw(worker_id, worker_ip, prov, "🛑 IP BLACKLISTED para " + prov + " - parando envio")
-                                break
+                    
+                    # Se recebeu muitos greylists seguidos, aborta o provedor para não perder tempo
+                    if len(greylist_batch) > 5:
+                        smtp_log_raw(worker_id, worker_ip, prov, "⚠️ GREYLIST em massa detectado. A pausar envio para " + prov)
+                        prover_abort = True
+                        rcpt_erro_fatal = True
 
                     if greylist_batch:
                         for em_gl in greylist_batch:
                             with GLOBAL["stats_lock"]:
                                 prev_gl = GLOBAL.setdefault("greylist_attempts_map", {}).get((prov, em_gl), 0)
                                 new_tent = prev_gl + 1
-                            if new_tent > MAX_RETRY_ATTEMPTS:
-                                with GLOBAL["stats_lock"]:
-                                    GLOBAL["smtp_abandonados"] += 1
-                                    GLOBAL["greylist_attempts_map"].pop((prov, em_gl), None)
-                                smtp_log("ABANDONADO (greylist max " + str(new_tent) + "): " + em_gl + " para " + prov)
-                                continue
+                                if new_tent > MAX_RETRY_ATTEMPTS:
+                                    with GLOBAL["stats_lock"]:
+                                        GLOBAL["smtp_abandonados"] += 1
+                                        GLOBAL["greylist_attempts_map"].pop((prov, em_gl), None)
+                                    smtp_log("ABANDONADO (greylist max " + str(new_tent) + "): " + em_gl + " para " + prov)
+                                    continue
                             with GLOBAL["stats_lock"]:
                                 GLOBAL["greylist_attempts_map"][(prov, em_gl)] = new_tent
                             adicionar_greylist(prov, [em_gl], tentativa=new_tent)
-
+                    
                     if too_many_detectado:
                         novo_lim, acao = adaptar_batch_size(prov, {"too_many_at": len(batch)})
                         smtp_log_raw(worker_id, worker_ip, prov, "  452 TOO_MANY - batch " + acao + " para " + str(novo_lim))
                         rcpt_limit = novo_lim
-
-                    if rcpt_erro_fatal:
+                    
+                    if rcpt_erro_fatal or prover_abort:
                         nao_processados = [b for b in batch if b not in set(aceitos)]
                         if nao_processados:
                             fila.extendleft(reversed(nao_processados))
                         fechar_canal(sock)
                         break
-
+                    
                     if not aceitos:
                         try:
                             sock.sendall(b"RSET\r\n")
@@ -3821,7 +3709,7 @@ def enviar_para_provedor(task):
                             pass
                         enviados_conta += bs
                         continue
-
+                    
                     try:
                         sock.sendall(b"DATA\r\n")
                         dr = recv_smtp(sock)
@@ -3844,7 +3732,7 @@ def enviar_para_provedor(task):
                             GLOBAL["smtp_erros"] += len(aceitos)
                         fila.extendleft(reversed(aceitos))
                         break
-
+                    
                     try:
                         payload = aplicar_mutacao_abracadabra(html_base, conta, aceitos)
                         if not payload.endswith(b"\r\n"):
@@ -3873,21 +3761,12 @@ def enviar_para_provedor(task):
                                 registrar_aceite(em_aceite, prov, conta.get("identity_id", ""), mx_host)
                             talvez_salvar_checkpoint()
                         else:
-                            # [C9] Verificar se o FINAL é 554 SPAM
-                            final_code = 0
-                            if fr:
-                                try:
-                                    final_code = int(fr[0][:3])
-                                except Exception:
-                                    pass
-                            if final_code == 554:
-                                smtp_log_raw(worker_id, worker_ip, prov, "🛑 DATA REJEITADO 554 SPAM - IP " + str(worker_ip) + " queimado para " + prov)
-                                blacklisted = registar_spam_554(worker_ip, prov)
-                                if blacklisted:
-                                    smtp_log_raw(worker_id, worker_ip, prov, "🛑 IP BLACKLISTED para " + prov + " (DATA 554)")
                             res["rejeitados"] += len(aceitos)
                             with GLOBAL["stats_lock"]:
                                 GLOBAL["smtp_rejeitados"] += len(aceitos)
+                            # Se o DATA final for rejeitado (ex: 554 SPAM), aborta o provedor
+                            if fr and fr[0].startswith("554"):
+                                prover_abort = True
                     except Exception as e:
                         smtp_log_raw(worker_id, worker_ip, prov, "  PAYLOAD erro: " + str(e)[:140])
                         res["erros"] += len(aceitos)
@@ -3908,12 +3787,8 @@ def enviar_para_provedor(task):
                     break
                 if identity_reached_limit(identity_id):
                     break
-                # [C9] Se blacklist foi activada, parar o loop
-                if worker_ip != "---" and is_spam_blacklisted(worker_ip, prov):
-                    smtp_log_raw(worker_id, worker_ip, prov, "🛑 SPAM BLACKLIST - parando envio para " + prov)
-                    break
-    except Exception:
-        debug_log("enviar_para_provedor " + prov + ": " + traceback.format_exc())
+        except Exception:
+            debug_log("enviar_para_provedor " + prov + ": " + traceback.format_exc())
     finally:
         try:
             fh.close()
@@ -3972,12 +3847,6 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
             if identity_reached_limit(identity_id):
                 smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE " + identity_id + " ATINGIU LIMITE GLOBAL - WORKER A TERMINAR")
                 break
-            # [C9] Verificar blacklist SPAM 554 antes de tentar
-            if worker_ip != "---" and is_spam_blacklisted(worker_ip, prov):
-                smtp_log_raw(worker_id, worker_ip, prov, "🛑 SPAM BLACKLIST - saltando provedor")
-                providers_queue.append(prov)
-                time.sleep(1.0)
-                continue
             with GLOBAL["orcamento_lock"]:
                 orc_ip = GLOBAL["orcamento_por_ip"].get(worker_ip, {})
                 if orc_ip.get(prov, 0) >= IP_BUDGET_POR_PROVEDOR:
@@ -4040,7 +3909,7 @@ def fase_envio_massivo(mxs, contas, html_base):
             ficheiros_ok, disk_ok = validar_fase2c_no_disco(sorted(mxs.keys()))
             if disk_ok:
                 marcar_fase("FASE2C_DOWNLOAD", True,
-                           str(ficheiros_ok) + "/" + str(len(mxs)) + " ficheiros no disco (self-heal)")
+                            str(ficheiros_ok) + "/" + str(len(mxs)) + " ficheiros no disco (self-heal)")
                 faltam = fases_faltantes_para_envio()
     if faltam:
         dizer("  FASE 6 BLOQUEADA - fases obrigatorias incompletas: " + ", ".join(faltam))
@@ -4049,6 +3918,7 @@ def fase_envio_massivo(mxs, contas, html_base):
     if not contas:
         marcar_fase("FASE6_ENVIO", False, "sem contas")
         return
+    
     ficheiros_ok = 0
     ficheiros_faltam = 0
     for prov in mxs.keys():
@@ -4067,6 +3937,7 @@ def fase_envio_massivo(mxs, contas, html_base):
         if ficheiros_ok == 0:
             marcar_fase("FASE6_ENVIO", False, "0 ficheiros de email disponíveis")
             return
+
     aracloud_mgr = ARACLOUD_MGR_SINGLETON or AracloudManager()
     workers_config = aracloud_mgr.obter_lista_workers()
     if not workers_config:
@@ -4230,7 +4101,7 @@ def enviar_email_unico(dest, assunto, html, conta):
         fechar_canal(sock)
 
 def gerar_relatorio(rt):
-    assunto = "VERISCOPE V23.13 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
+    assunto = "VERISCOPE V23.12 - " + datetime.now().strftime('%Y-%m-%d %H:%M')
     linhas_fases = ""
     try:
         with GLOBAL["stats_lock"]:
@@ -4253,7 +4124,7 @@ body{font-family:Arial;margin:20px;color:#222}h1{color:#2c5f2d}h2{color:#3a7d44}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:7px;font-size:13px}
 th{background:#3a7d44;color:#fff;text-align:left}.ok{color:#2c5f2d;font-weight:bold}ul{line-height:1.7}
 </style></head><body>
-<h1>VERISCOPE V23.13 - IP Primário + SMTP Pool + Validação Outbound</h1>
+<h1>VERISCOPE V23.12 - IP Primário + SMTP Pool + Validação Outbound</h1>
 <h2>Resumo</h2><ul>
 <li>IPs Aracloud activos (com SMTP OK): <b>""" + str(len(GLOBAL.get('aracloud_ips_ativos', []))) + """</b></li>
 <li>VPS em quarentena (porta 25 bloqueada): <b>""" + str(n_quar) + """</b></li>
@@ -4303,7 +4174,7 @@ def verificar_fase2c_completa(provedores_esperados):
         return False
     if not fase_ja_completa("FASE2C_DOWNLOAD"):
         marcar_fase("FASE2C_DOWNLOAD", True,
-                   str(ficheiros_ok) + "/" + str(len(provedores_esperados)) + " ficheiros no disco (self-heal)")
+                    str(ficheiros_ok) + "/" + str(len(provedores_esperados)) + " ficheiros no disco (self-heal)")
     return True
 
 def main():
@@ -4324,7 +4195,7 @@ def main():
         GLOBAL["status"] = "RUNNING"
         if config.get("exec_id"):
             execution_id = config["exec_id"]
-            GLOBAL["exec_id"] = execution_id
+        GLOBAL["exec_id"] = execution_id
         if config.get("ip_colab"):
             GLOBAL["ip_colab"] = config["ip_colab"]
         if config.get("start_time"):
@@ -4396,36 +4267,36 @@ def main():
                                 with GLOBAL_IP_REG_LOCK:
                                     if _ip not in GLOBAL["aracloud_ips_ativos"]:
                                         GLOBAL["aracloud_ips_ativos"].append(_ip)
-                                pool = SSHTransportPool(
-                                    relay_ip=_ip,
-                                    ssh_connect_kwargs={
-                                        "username": _usuario, "key_filename": _pem,
-                                        "timeout": SSH_CONNECT_TIMEOUT, "allow_agent": False, "look_for_keys": False
-                                    }
-                                )
-                                initial_transport = _ssh_prim.get_transport()
-                                if initial_transport:
-                                    initial_transport.set_keepalive(15)
-                                    pool._transports.append({
-                                        "client": _ssh_prim,
-                                        "transport": initial_transport,
-                                        "semaphore": threading.BoundedSemaphore(pool.max_channels_per_transport),
-                                        "active_channels": 0
-                                    })
-                                smtp_ok = probe_smtp_outbound(pool)
-                                _estado["smtp_ok"] = smtp_ok
-                                _estado["transport_pool"] = pool
-                                GLOBAL["aracloud_clients_ssh"][_ip] = _ssh_prim
-                                with GLOBAL["orcamento_lock"]:
-                                    GLOBAL.setdefault("orcamento_por_ip", {}).setdefault(_ip, {})
-                                if smtp_ok:
-                                    reconectados += 1
-                                else:
-                                    with GLOBAL["vps_quarantine_lock"]:
-                                        GLOBAL["vps_quarantine"][_ip] = {"nome": _nome, "motivo": "porta 25 bloqueada"}
-                                    dizer("  🛑 " + _nome + " (" + _ip + "): reconectado SSH mas porta 25 bloqueada - quarentena")
-                with GLOBAL["aracloud_lock"]:
-                    GLOBAL["aracloud_contas"][_nome] = _estado
+                        pool = SSHTransportPool(
+                            relay_ip=_ip,
+                            ssh_connect_kwargs={
+                                "username": _usuario, "key_filename": _pem,
+                                "timeout": SSH_CONNECT_TIMEOUT, "allow_agent": False, "look_for_keys": False
+                            }
+                        )
+                        initial_transport = _ssh_prim.get_transport()
+                        if initial_transport:
+                            initial_transport.set_keepalive(15)
+                            pool._transports.append({
+                                "client": _ssh_prim,
+                                "transport": initial_transport,
+                                "semaphore": threading.BoundedSemaphore(pool.max_channels_per_transport),
+                                "active_channels": 0
+                            })
+                        smtp_ok = probe_smtp_outbound(pool)
+                        _estado["smtp_ok"] = smtp_ok
+                        _estado["transport_pool"] = pool
+                        GLOBAL["aracloud_clients_ssh"][_ip] = _ssh_prim
+                        with GLOBAL["orcamento_lock"]:
+                            GLOBAL.setdefault("orcamento_por_ip", {}).setdefault(_ip, {})
+                        if smtp_ok:
+                            reconectados += 1
+                        else:
+                            with GLOBAL["vps_quarantine_lock"]:
+                                GLOBAL["vps_quarantine"][_ip] = {"nome": _nome, "motivo": "porta 25 bloqueada"}
+                            dizer("  🛑 " + _nome + " (" + _ip + "): reconectado SSH mas porta 25 bloqueada - quarentena")
+            with GLOBAL["aracloud_lock"]:
+                GLOBAL["aracloud_contas"][_nome] = _estado
             dizer("[RECUPERACAO] " + str(reconectados) + " IPs Primários reconectados (SSH+SMTP)")
             ARACLOUD_MGR_SINGLETON = _mgr
         except Exception as e_rec:
@@ -4467,20 +4338,17 @@ def main():
         limpar_logs_antigos(preservar_checkpoints=True, preservar_saida=True)
     else:
         limpar_logs_antigos(preservar_checkpoints=False, preservar_saida=False)
-
+    
     LOG_FILE = os.path.join(LOG_DIR, "log_" + execution_id + ".txt")
     SMTP_LOG = os.path.join(LOG_DIR, "smtp_" + execution_id + ".txt")
     DEBUG_LOG = os.path.join(LOG_DIR, "debug_" + execution_id + ".txt")
-
     try:
         for fp in (LOG_FILE, SMTP_LOG, DEBUG_LOG, DESEC_LOG, SMTP_RAW_LOG):
             os.makedirs(os.path.dirname(fp) or ".", exist_ok=True)
             open(fp, "w", encoding="utf-8").close()
     except Exception:
         pass
-
     GLOBAL["user_unknowns_file"] = UNKNOWN_FILE_LOCAL
-
     threading.Thread(target=monitor_live, daemon=True).start()
     threading.Thread(target=keep_alive_thread, daemon=True).start()
     threading.Thread(target=time_limit_watcher, daemon=True).start()
@@ -4488,19 +4356,15 @@ def main():
     threading.Thread(target=watchdog_handshake, daemon=True).start()
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
-
-    dizer("VERISCOPE V23.13 HEADLESS [" + execution_id + "]")
+    dizer("VERISCOPE V23.12 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: IPs Primários + SMTP Pool + Validação Outbound + 110 Identidades")
-    dizer("[V23.13] C1-C6 originais + C7:banner multi-linha + C8:flush + C9:SPAM blacklist + C10:greylist adaptativo")
+    dizer("[V23.12] C1:MAIL FROM fix | C2:recv_smtp fix | C3:SMTP probe | C5:time-per-job | C6:11 VPS | C7:Banner Multi-linha | C8:Circuit Breaker | C9:Abort 554")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
-
     baixar_ficheiros_campanha()
-
     contas = []
     html_base = ""
     mxs = {}
     rt = None
-
     try:
         ip_colab = obter_ip_colab()
         with GLOBAL["stats_lock"]:
@@ -4540,7 +4404,7 @@ def main():
             _fok, _dok = validar_fase2c_no_disco(sorted(mxs.keys()))
             if _dok and not fase_ja_completa("FASE2C_DOWNLOAD"):
                 marcar_fase("FASE2C_DOWNLOAD", True,
-                           str(_fok) + "/" + str(len(mxs)) + " ficheiros (reconciliação final)")
+                            str(_fok) + "/" + str(len(mxs)) + " ficheiros (reconciliação final)")
         if GLOBAL.get("emergency_stop"):
             raise KeyboardInterrupt()
         baixar_unknowns_acumulado()
@@ -4639,7 +4503,7 @@ def main():
                         f.write(cr)
                     api = HfApi(token=HF_TOKEN)
                     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_13_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
+                    api.upload_file(path_or_fileobj=rp, path_in_repo="reports/v23_12_" + ts + ".html", repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
                     dizer("  Relatorio enviado para HuggingFace")
                 except Exception as e:
                     dizer("  AVISO: upload do relatorio falhou (" + str(e)[:110] + ")")
@@ -4653,7 +4517,6 @@ def main():
             salvar_logs_hf()
         except Exception as e:
             debug_log("salvar_logs_hf: " + str(e))
-
         with GLOBAL["stats_lock"]:
             aceites_f = rt['aceites']
             tentados_f = rt['tentados']
@@ -4677,7 +4540,6 @@ def main():
         with GLOBAL["vps_quarantine_lock"]:
             n_quar_f = len(GLOBAL.get('vps_quarantine', {}))
         taxa = aceites_f / max(1, tentados_f) * 100
-
         print("\n" + "=" * 70, flush=True)
         print("EXECUCAO TERMINADA - " + str(GLOBAL.get('exec_id')), flush=True)
         print("  Aceites (250 OK) : " + "{:,}".format(aceites_f), flush=True)
