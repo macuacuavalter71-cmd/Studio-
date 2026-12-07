@@ -1052,12 +1052,31 @@ def mutar_html_abracadabra(html_base, conta, recipient_email):
 def carregar_mail_from_variations():
     dizer("A carregar variacoes de Mail From (Display Name)...")
     variations = []
-    candidatos = [os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL), MAIL_FROM_FILE_LOCAL, "/content/" + MAIL_FROM_FILE_LOCAL]
+    # Procura por QUALQUER ficheiro mail_from*.txt em múltiplos locais
+    candidatos = []
+    for d in (BASE_LOCAL, "/content", "."):
+        try:
+            for achado in glob.glob(os.path.join(d, "mail_from*.txt")):
+                candidatos.append(achado)
+        except Exception:
+            pass
+    # Adiciona nomes específicos como fallback
+    nomes_possiveis = [
+        MAIL_FROM_FILE_LOCAL,
+        "mail_from_alex_liquidity_alert_2115 (2).txt",
+        "mail_from_alex_liquidity_alert_2115.txt",
+    ]
+    for nome in nomes_possiveis:
+        candidatos.append(os.path.join(BASE_LOCAL, nome))
+        candidatos.append(nome)
+        candidatos.append("/content/" + nome)
+
     ficheiro = None
     for cand in candidatos:
         if os.path.exists(cand):
             ficheiro = cand
             break
+
     if ficheiro:
         try:
             with open(ficheiro, "r", encoding="utf-8", errors="ignore") as f:
@@ -1065,22 +1084,14 @@ def carregar_mail_from_variations():
                     linha = linha.strip()
                     if linha and not linha.startswith("#"):
                         variations.append(linha)
-            dizer("  Carregadas " + str(len(variations)) + " variacoes de Mail From do disco")
+            dizer("  ✅ Carregadas " + str(len(variations)) + " variacoes de " + ficheiro)
+            if variations:
+                dizer("  Amostra: " + str(variations[:3]))
         except Exception as e:
             dizer("  AVISO: Erro ao ler " + ficheiro + ": " + str(e)[:120])
     else:
-        try:
-            local_mf = hf_hub_download(repo_id=HF_LOGS_REPO, filename="campaign_data/templates/" + MAIL_FROM_FILE_LOCAL, repo_type="dataset", token=HF_TOKEN, force_download=True)
-            os.makedirs(BASE_LOCAL, exist_ok=True)
-            shutil.copy(local_mf, os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL))
-            with open(os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL), "r", encoding="utf-8", errors="ignore") as f:
-                for linha in f:
-                    linha = linha.strip()
-                    if linha and not linha.startswith("#"):
-                        variations.append(linha)
-            dizer("  Carregadas " + str(len(variations)) + " variacoes do HuggingFace")
-        except Exception as e2:
-            dizer("  AVISO: Falha no download HF: " + str(e2)[:120])
+        dizer("  ⚠️ Nenhum ficheiro de From Names encontrado")
+
     GLOBAL["mail_from_variations"] = variations
     GLOBAL["mail_from_idx_counter"] = 0
     return variations
