@@ -2,7 +2,7 @@
 """
 VERISCOPE V23.12 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DNS
-CORREÇÕES CRÍTICAS V23.12-FIX2 (SMTP + Pool + Circuit Breaker):
+CORREÇÕES CRÍTICAS V23.12-FIX2 (SMTP + Pool + Circuit Breaker + Indentação):
 [C1] MAIL FROM: condição invertida corrigida (sucesso agora continua para RCPT)
 [C2] recv_smtp: retorna imediatamente ao completar a resposta (não bloqueia 60s)
 [C3] Gate SMTP outbound: cada VPS é testado para porta 25 antes de virar worker
@@ -12,6 +12,7 @@ CORREÇÕES CRÍTICAS V23.12-FIX2 (SMTP + Pool + Circuit Breaker):
 [C7] FIX: Leitura de Banner Multi-linha (Resolve EHLO REJEITADO em provedores como Onet/Amorki)
 [C8] FIX: Circuit Breaker (Impede que workers fiquem presos horas em provedores com 0% de aceite)
 [C9] FIX: Abort imediato em 554 SPAM/BLACKLIST para preservar reputação do IP
+[C10] FIX: Indentação do try/except em enviar_para_provedor (Resolve SyntaxError)
 """
 import os
 import sys
@@ -2067,15 +2068,15 @@ class SSHTransportPool:
             return
         with self._condition:
             lease = self._channel_leases.pop(id(channel), None)
-        try:
-            channel.close()
-        except Exception:
-            pass
-        finally:
-            if lease:
-                slot, dest_sem = lease
-                dest_sem.release()
-                self._release_transport(slot)
+            try:
+                channel.close()
+            except Exception:
+                pass
+            finally:
+                if lease:
+                    slot, dest_sem = lease
+                    dest_sem.release()
+                    self._release_transport(slot)
 
     def _acquire_transport(self, timeout):
         deadline = time.monotonic() + timeout
@@ -2388,8 +2389,8 @@ class AracloudManager:
             return 0, False
         with GLOBAL["aracloud_lock"]:
             conta_estado = dict(GLOBAL["aracloud_contas"].get(nome_conta, {}) or {})
-            conta_estado["server_id"] = server_id
-            conta_estado["pem_path"] = pem_path
+        conta_estado["server_id"] = server_id
+        conta_estado["pem_path"] = pem_path
         hoje = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if conta_estado.get("data") != hoje:
             conta_estado["total_ips_unicos"] = 0
@@ -2641,11 +2642,6 @@ def _canal_suporta_tls(sock):
     return True
 
 def _ler_banner_com_deadline(canal, timeout_total=20):
-    """
-    [C7] CORREÇÃO CRÍTICA: Lê banners SMTP multi-linha corretamente.
-    Anteriormente quebrava no primeiro \r\n, deixando o resto do banner no buffer,
-    o que causava "EHLO REJEITADO" quando o recv_smtp lia o resto do banner em vez da resposta 250.
-    """
     buf = b""
     fim = time.time() + timeout_total
     while time.time() < fim:
@@ -2661,11 +2657,9 @@ def _ler_banner_com_deadline(canal, timeout_total=20):
         if not d:
             break
         buf += d
-        # Verifica se a resposta SMTP multi-linha terminou
         lines = buf.split(b"\r\n")
         if len(lines) >= 2 and lines[-1] == b"":
             final_line = lines[-2].decode(errors="ignore")
-            # Uma linha final de resposta SMTP tem 3 dígitos seguidos de espaço
             if len(final_line) >= 4 and final_line[:3].isdigit() and final_line[3] == ' ':
                 break
     txt = buf.decode(errors="ignore").strip()
@@ -3434,7 +3428,6 @@ def enviar_para_provedor(task):
             if check_stop_file():
                 break
             
-            # [C8] Circuit Breaker: Se a taxa de aceitação for muito baixa após 200 tentativas, aborta o provedor
             if res["tentados"] > 200 and (res["aceites"] / max(1, res["tentados"])) < 0.01:
                 smtp_log_raw(worker_id, worker_ip, prov, "🛑 CIRCUIT BREAKER: Taxa de aceite muito baixa (" + str(res["aceites"]) + "/" + str(res["tentados"]) + "). A saltar provedor.")
                 prover_abort = True
@@ -3634,7 +3627,6 @@ def enviar_para_provedor(task):
                                         res["rejeitados"] += 1
                                         with GLOBAL["stats_lock"]:
                                             GLOBAL["smtp_rejeitados"] += 1
-                                        # [C9] Aborta imediatamente para não queimar o IP e a lista
                                         rcpt_erro_fatal = True
                                         prover_abort = True
                                         break
@@ -3668,7 +3660,6 @@ def enviar_para_provedor(task):
                             rcpt_erro_fatal = True
                             break
                     
-                    # Se recebeu muitos greylists seguidos, aborta o provedor para não perder tempo
                     if len(greylist_batch) > 5:
                         smtp_log_raw(worker_id, worker_ip, prov, "⚠️ GREYLIST em massa detectado. A pausar envio para " + prov)
                         prover_abort = True
@@ -3764,7 +3755,6 @@ def enviar_para_provedor(task):
                             res["rejeitados"] += len(aceitos)
                             with GLOBAL["stats_lock"]:
                                 GLOBAL["smtp_rejeitados"] += len(aceitos)
-                            # Se o DATA final for rejeitado (ex: 554 SPAM), aborta o provedor
                             if fr and fr[0].startswith("554"):
                                 prover_abort = True
                     except Exception as e:
@@ -3787,8 +3777,8 @@ def enviar_para_provedor(task):
                     break
                 if identity_reached_limit(identity_id):
                     break
-        except Exception:
-            debug_log("enviar_para_provedor " + prov + ": " + traceback.format_exc())
+    except Exception:
+        debug_log("enviar_para_provedor " + prov + ": " + traceback.format_exc())
     finally:
         try:
             fh.close()
@@ -4358,7 +4348,7 @@ def main():
     time.sleep(1)
     dizer("VERISCOPE V23.12 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: IPs Primários + SMTP Pool + Validação Outbound + 110 Identidades")
-    dizer("[V23.12] C1:MAIL FROM fix | C2:recv_smtp fix | C3:SMTP probe | C5:time-per-job | C6:11 VPS | C7:Banner Multi-linha | C8:Circuit Breaker | C9:Abort 554")
+    dizer("[V23.12] C1:MAIL FROM fix | C2:recv_smtp fix | C3:SMTP probe | C5:time-per-job | C6:11 VPS | C7:Banner Multi-linha | C8:Circuit Breaker | C9:Abort 554 | C10:Syntax Fix")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
