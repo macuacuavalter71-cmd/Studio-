@@ -652,16 +652,33 @@ def reset_global_state():
     })
     return execution_id
 
-def get_identity_sent_count(identity_id):
+def _chave_id_prov(identity_id, provedor):
+    return str(identity_id) + "|" + str(provedor)
+
+def get_identity_sent_count(identity_id, provedor=None):
     if not identity_id:
         return 0
     with GLOBAL["stats_lock"]:
-        return int(GLOBAL.get("emails_sent_per_identity", {}).get(identity_id, 0))
+        d = GLOBAL.get("emails_sent_per_identity", {})
+        if provedor is None:
+            prefix = str(identity_id) + "|"
+            return int(sum(v for k, v in d.items() if isinstance(k, str) and k.startswith(prefix)))
+        return int(d.get(_chave_id_prov(identity_id, provedor), 0))
 
-def identity_reached_limit(identity_id):
+def identity_reached_limit(identity_id, provedor=None):
     if not identity_id:
         return True
-    return get_identity_sent_count(identity_id) >= MAX_EMAILS_POR_IDENTIDADE
+    if provedor is None:
+        return False
+    return get_identity_sent_count(identity_id, provedor) >= MAX_EMAILS_POR_IDENTIDADE
+
+def identity_esgotada_em_todos(identity_id, provedores):
+    if not identity_id:
+        return True
+    for p in provedores:
+        if get_identity_sent_count(identity_id, p) < MAX_EMAILS_POR_IDENTIDADE:
+            return False
+    return True
 
 class RateController:
     def __init__(self):
