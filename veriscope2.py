@@ -2,12 +2,7 @@
 """
 VERISCOPE V23.12 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DNS
-VERSÃO = CÓDIGO ANEXADO (FIX3) SEM ALTERAÇÕES, EXCEPTO:
-[C6] FIX: Leitura robusta dos From Names (2115 variações) - ÚNICA alteração vs versão anexada
-      - Descobre o ficheiro com qualquer nome (com/sem espaço, com/sem "(2)")
-      - Procura por glob em /content, BASE_LOCAL e cwd
-      - Tenta múltiplos caminhos no HuggingFace
-      - Log de prova no arranque: contagem + amostra de 3 nomes
+CORREÇÕES CRÍTICAS V23.12-FIX3 (Cooldowns + Drop Detection + TLS Validation):
 [C1] FIX: Validação do 2º EHLO pós-STARTTLS (Evita enviar MAIL FROM em conexão morta)
 [C2] FIX: Tratamento de Respostas Vazias [] (Drop de conexão por Rate Limit/Bloqueio)
 [C3] FIX: Cooldown Global de Provedores (Impede loop infinito de reconexão em servidores que dão Drop)
@@ -1057,24 +1052,7 @@ def mutar_html_abracadabra(html_base, conta, recipient_email):
 def carregar_mail_from_variations():
     dizer("A carregar variacoes de Mail From (Display Name)...")
     variations = []
-    nomes_possiveis = [
-        MAIL_FROM_FILE_LOCAL,
-        "mail_from_alex_liquidity_alert_2115 (2).txt",
-        "mail_from_alex_liquidity_alert_2115 (1).txt",
-        "mail_from_alex_liquidity_alert_2115.txt",
-    ]
-    candidatos = []
-    for nome in nomes_possiveis:
-        candidatos.append(os.path.join(BASE_LOCAL, nome))
-        candidatos.append(nome)
-        candidatos.append("/content/" + nome)
-    try:
-        for d in (BASE_LOCAL, "/content", "."):
-            for achado in glob.glob(os.path.join(d, "mail_from*.txt")):
-                if achado not in candidatos:
-                    candidatos.append(achado)
-    except Exception:
-        pass
+    candidatos = [os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL), MAIL_FROM_FILE_LOCAL, "/content/" + MAIL_FROM_FILE_LOCAL]
     ficheiro = None
     for cand in candidatos:
         if os.path.exists(cand):
@@ -1087,35 +1065,22 @@ def carregar_mail_from_variations():
                     linha = linha.strip()
                     if linha and not linha.startswith("#"):
                         variations.append(linha)
-            dizer("  Carregadas " + str(len(variations)) + " variacoes de Mail From do disco (" + str(ficheiro) + ")")
+            dizer("  Carregadas " + str(len(variations)) + " variacoes de Mail From do disco")
         except Exception as e:
             dizer("  AVISO: Erro ao ler " + ficheiro + ": " + str(e)[:120])
     else:
-        caminhos_hf = [
-            "campaign_data/templates/" + MAIL_FROM_FILE_LOCAL,
-            "campaign_data/" + MAIL_FROM_FILE_LOCAL,
-            MAIL_FROM_FILE_LOCAL,
-            "campaign_data/templates/mail_from_alex_liquidity_alert_2115 (2).txt",
-        ]
-        for ch in caminhos_hf:
-            if variations:
-                break
-            try:
-                local_mf = hf_hub_download(repo_id=HF_LOGS_REPO, filename=ch, repo_type="dataset", token=HF_TOKEN, force_download=True)
-                os.makedirs(BASE_LOCAL, exist_ok=True)
-                shutil.copy(local_mf, os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL))
-                with open(local_mf, "r", encoding="utf-8", errors="ignore") as f:
-                    for linha in f:
-                        linha = linha.strip()
-                        if linha and not linha.startswith("#"):
-                            variations.append(linha)
-                dizer("  Carregadas " + str(len(variations)) + " variacoes do HuggingFace (" + ch + ")")
-            except Exception as e2:
-                debug_log("hf mail_from " + ch + ": " + str(e2)[:120])
-    if variations:
-        dizer("  ✅ FROM NAMES ACTIVOS: " + str(len(variations)) + " variacoes | amostra: " + str(variations[:3]))
-    else:
-        dizer("  🛑 FALHA CRITICA: 0 variacoes de From Name carregadas - fallback por base sera usado")
+        try:
+            local_mf = hf_hub_download(repo_id=HF_LOGS_REPO, filename="campaign_data/templates/" + MAIL_FROM_FILE_LOCAL, repo_type="dataset", token=HF_TOKEN, force_download=True)
+            os.makedirs(BASE_LOCAL, exist_ok=True)
+            shutil.copy(local_mf, os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL))
+            with open(os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL), "r", encoding="utf-8", errors="ignore") as f:
+                for linha in f:
+                    linha = linha.strip()
+                    if linha and not linha.startswith("#"):
+                        variations.append(linha)
+            dizer("  Carregadas " + str(len(variations)) + " variacoes do HuggingFace")
+        except Exception as e2:
+            dizer("  AVISO: Falha no download HF: " + str(e2)[:120])
     GLOBAL["mail_from_variations"] = variations
     GLOBAL["mail_from_idx_counter"] = 0
     return variations
@@ -3801,9 +3766,9 @@ def enviar_para_provedor(task):
                             res["aceites"] += len(aceitos)
                             res["via_aracloud"] += len(aceitos)
                             with GLOBAL["stats_lock"]:
-                                GLOBAL["smtp_aceites"] += len(aceites)
-                                GLOBAL["smtp_via_aracloud"] = GLOBAL.get("smtp_via_aracloud", 0) + len(aceites)
-                                GLOBAL["emails_sent_per_identity"][identity_id] = GLOBAL["emails_sent_per_identity"].get(identity_id, 0) + len(aceites)
+                                GLOBAL["smtp_aceites"] += len(aceitos)
+                                GLOBAL["smtp_via_aracloud"] = GLOBAL.get("smtp_via_aracloud", 0) + len(aceitos)
+                                GLOBAL["emails_sent_per_identity"][identity_id] = GLOBAL["emails_sent_per_identity"].get(identity_id, 0) + len(aceitos)
                             for em_aceite in aceitos:
                                 GLOBAL.get("retry_attempts_map", {}).pop((prov, em_aceite), None)
                                 GLOBAL.get("greylist_attempts_map", {}).pop((prov, em_aceite), None)
@@ -4420,7 +4385,7 @@ def main():
     time.sleep(1)
     dizer("VERISCOPE V23.12 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: IPs Primários + SMTP Pool + Validação Outbound + 110 Identidades")
-    dizer("[V23.12] BASE=FIX3 ANEXADO | ÚNICA ALTERAÇÃO: C6 leitura robusta dos 2115 From Names")
+    dizer("[V23.12] C1:MAIL FROM fix | C2:recv_smtp fix | C3:SMTP probe | C5:time-per-job | C6:11 VPS | C7:Banner Multi-linha | C8:Circuit Breaker | C9:Abort 554 | C10:Cooldowns Globais")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
