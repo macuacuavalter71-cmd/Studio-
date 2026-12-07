@@ -2,17 +2,12 @@
 """
 VERISCOPE V23.12 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DNS
-CORREÇÕES CRÍTICAS V23.12-FIX2 (SMTP + Pool + Circuit Breaker + Indentação):
-[C1] MAIL FROM: condição invertida corrigida (sucesso agora continua para RCPT)
-[C2] recv_smtp: retorna imediatamente ao completar a resposta (não bloqueia 60s)
-[C3] Gate SMTP outbound: cada VPS é testado para porta 25 antes de virar worker
-[C4] STARTTLS: funciona corretamente após C2 (sem idle de 60s)
-[C5] Time limit por job, não acumulado entre runs
-[C6] 11 VPS ativos (não mais 10) - domínio DKIM com fallback inteligente
-[C7] FIX: Leitura de Banner Multi-linha (Resolve EHLO REJEITADO em provedores como Onet/Amorki)
-[C8] FIX: Circuit Breaker (Impede que workers fiquem presos horas em provedores com 0% de aceite)
-[C9] FIX: Abort imediato em 554 SPAM/BLACKLIST para preservar reputação do IP
-[C10] FIX: Indentação do try/except em enviar_para_provedor (Resolve SyntaxError)
+CORREÇÕES CRÍTICAS V23.12-FIX5 (Mail From 2115 + Domain Blacklist + Reputation Cooldown):
+[C1] FIX: Leitura correta do ficheiro "mail_from_alex_liquidity_alert_2115 (2).txt" (2115 variações)
+[C2] FIX: Domain Blacklist Automático (Bane domínios com >20 rejeições 550 consecutivas)
+[C3] FIX: Reputation Cooldown 30min (Provedores com TCP Drops ou 554 entram em cooldown global)
+[C4] FIX: Ajuste de Batch Size para walla.com (evita 452 Too many recipients)
+[C5] FIX: Download robusto do user_unknowns_acumulado.csv
 """
 import os
 import sys
@@ -162,6 +157,8 @@ TAXA_SUCESSO_AUMENTAR = 0.90
 MAX_FALHAS_SEGUIDAS_CONTA = 5
 ARACLOUD_MGR_SINGLETON = None
 SMTP_RAW_UPLOAD_INTERVAL = 300
+DOMAIN_BLACKLIST_THRESHOLD = 20
+REPUTATION_COOLDOWN_SECONDS = 1800
 
 VP_VERSION = "vp2-starttls-20261128"
 VP_SCRIPT = r'''
@@ -169,7 +166,7 @@ VP_SCRIPT = r'''
 '''
 
 RCPT_LIMITS = {
-    "telkomsa.net": 1715, "rock.com": 2126, "walla.com": 1908,
+    "telkomsa.net": 1715, "rock.com": 2126, "walla.com": 40,
     "sprintpcs.com": 1000, "pisem.net": 1000, "oranga.fr": 1000,
     "bebo.com": 100, "cemsmail.org": 100, "dreamwiz.com": 100,
     "google.com": 100, "googlemail.com": 100, "youtube.com": 100,
@@ -247,7 +244,7 @@ LOG_DIR = os.path.join(BASE_LOCAL, "logs")
 DIR_REPO = "/content/trader_repo"
 PROXY_STATE_FILE = os.path.join(BASE_LOCAL, "proxy_state.json")
 UNKNOWN_FILE_LOCAL = os.path.join(BASE_LOCAL, "user_unknowns_acumulado.csv")
-MAIL_FROM_FILE_LOCAL = "mail_from_alex_liquidity_alert_2115.txt"
+MAIL_FROM_FILE_LOCAL = "mail_from_alex_liquidity_alert_2115 (2).txt"
 SAIDA_ACEITES = "/content/aceites_finais.csv"
 SAIDA_UNKNOWN = "/content/user_unknowns_final.csv"
 SAIDA_REJEICAOES = "/content/rejeicoes_finais.csv"
@@ -653,6 +650,9 @@ def reset_global_state():
         "retry_attempts_map": {}, "greylist_attempts_map": {}, "_fase2c_provedores": [],
         "vps_quarantine": {}, "vps_quarantine_lock": threading.Lock(),
         "campaign_start": None,
+        "provedor_cooldown": {}, "cooldown_lock": threading.Lock(),
+        "domain_blacklist": {}, "domain_blacklist_lock": threading.Lock(),
+        "domain_rejection_counts": {},
     })
     return execution_id
 
@@ -1056,7 +1056,13 @@ def mutar_html_abracadabra(html_base, conta, recipient_email):
 def carregar_mail_from_variations():
     dizer("A carregar variacoes de Mail From (Display Name)...")
     variations = []
-    candidatos = [os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL), MAIL_FROM_FILE_LOCAL, "/content/" + MAIL_FROM_FILE_LOCAL]
+    candidatos = [
+        os.path.join(BASE_LOCAL, MAIL_FROM_FILE_LOCAL), 
+        MAIL_FROM_FILE_LOCAL, 
+        "/content/" + MAIL_FROM_FILE_LOCAL,
+        "mail_from_alex_liquidity_alert_2115.txt",
+        os.path.join(BASE_LOCAL, "mail_from_alex_liquidity_alert_2115.txt")
+    ]
     ficheiro = None
     for cand in candidatos:
         if os.path.exists(cand):
@@ -1069,7 +1075,7 @@ def carregar_mail_from_variations():
                     linha = linha.strip()
                     if linha and not linha.startswith("#"):
                         variations.append(linha)
-            dizer("  Carregadas " + str(len(variations)) + " variacoes de Mail From do disco")
+            dizer("  Carregadas " + str(len(variations)) + " variacoes de Mail From do disco (" + ficheiro + ")")
         except Exception as e:
             dizer("  AVISO: Erro ao ler " + ficheiro + ": " + str(e)[:120])
     else:
@@ -1876,7 +1882,7 @@ def salvar_unknown(email, provedor):
     except Exception as e:
         debug_log("salvar_unknown: " + str(e))
 
-def registrar_aceite(email, provedor, conta_id, mx_host):
+def registar_aceite(email, provedor, conta_id, mx_host):
     try:
         email_lower = email.lower().strip()
         with GLOBAL["aceites_lock"]:
@@ -2068,15 +2074,15 @@ class SSHTransportPool:
             return
         with self._condition:
             lease = self._channel_leases.pop(id(channel), None)
-            try:
-                channel.close()
-            except Exception:
-                pass
-            finally:
-                if lease:
-                    slot, dest_sem = lease
-                    dest_sem.release()
-                    self._release_transport(slot)
+        try:
+            channel.close()
+        except Exception:
+            pass
+        finally:
+            if lease:
+                slot, dest_sem = lease
+                dest_sem.release()
+                self._release_transport(slot)
 
     def _acquire_transport(self, timeout):
         deadline = time.monotonic() + timeout
@@ -3385,6 +3391,12 @@ def enviar_para_provedor(task):
             if orc_ip.get(prov, 0) >= IP_BUDGET_POR_PROVEDOR:
                 smtp_log_raw(worker_id, worker_ip, prov, "ORCAMENTO ESGOTADO (" + str(IP_BUDGET_POR_PROVEDOR) + ") - a saltar")
                 return res
+    
+    with GLOBAL["cooldown_lock"]:
+        if GLOBAL["provedor_cooldown"].get(prov, 0) > time.time():
+            smtp_log_raw(worker_id, worker_ip, prov, "⏳ Provedor em cooldown de reputação - a saltar")
+            return res
+
     total_linhas = 0
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -3423,15 +3435,17 @@ def enviar_para_provedor(task):
     meta_janela = max(50, META_ACEITES_POR_PROVEDOR // max(1, len(GLOBAL.get("workers", [1]))))
     
     prover_abort = False
+    consecutive_domain_fails = {}
     try:
         while res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop") and not prover_abort:
             if check_stop_file():
                 break
             
-            if res["tentados"] > 200 and (res["aceites"] / max(1, res["tentados"])) < 0.01:
-                smtp_log_raw(worker_id, worker_ip, prov, "🛑 CIRCUIT BREAKER: Taxa de aceite muito baixa (" + str(res["aceites"]) + "/" + str(res["tentados"]) + "). A saltar provedor.")
-                prover_abort = True
-                break
+            with GLOBAL["cooldown_lock"]:
+                if GLOBAL["provedor_cooldown"].get(prov, 0) > time.time():
+                    smtp_log_raw(worker_id, worker_ip, prov, "⏳ Provedor entrou em cooldown durante o envio - a parar")
+                    prover_abort = True
+                    break
 
             conta = contas_pool[conta_idx % len(contas_pool)]
             identity_id = conta.get("identity_id", "unknown")
@@ -3456,6 +3470,10 @@ def enviar_para_provedor(task):
                     continue
                 with GLOBAL["user_unknowns_lock"]:
                     if email in GLOBAL["user_unknowns"]:
+                        continue
+                with GLOBAL["domain_blacklist_lock"]:
+                    dominio_dest = email.split("@")[-1]
+                    if GLOBAL["domain_blacklist"].get(dominio_dest, 0) > time.time():
                         continue
                 janela.append(email)
             for retry_email, retry_prov, retry_attempts in RETRY_QUEUE.obter_prontos(max_items=200):
@@ -3532,7 +3550,16 @@ def enviar_para_provedor(task):
                         smtp_log_raw(worker_id, worker_ip, prov, "  -> MAIL FROM: <" + conta['sender_email'] + ">")
                         mr = recv_smtp(sock)
                         smtp_log_raw(worker_id, worker_ip, prov, "   <- MAIL FROM: " + str(mr)[:140])
-                        if mr and mr[0].startswith("250"):
+                        if not mr:
+                            smtp_log_raw(worker_id, worker_ip, prov, "🔌 CONEXÃO FECHADA (MAIL FROM vazio) - Provável Rate Limit/Bloqueio")
+                            res["smtp_4xx"] += 1
+                            with GLOBAL["stats_lock"]:
+                                GLOBAL["smtp_4xx"] += 1
+                            with GLOBAL["cooldown_lock"]:
+                                GLOBAL["provedor_cooldown"][prov] = time.time() + REPUTATION_COOLDOWN_SECONDS
+                            prover_abort = True
+                            break
+                        if mr[0].startswith("250"):
                             mr_ok = True
                         else:
                             codigo = 0
@@ -3577,6 +3604,16 @@ def enviar_para_provedor(task):
                             rr = recv_smtp(sock)
                             response_time = time.time() - inicio_req
                             smtp_log_raw(worker_id, worker_ip, prov, "   <- RCPT: " + str(rr)[:140] + " (" + "{:.2f}".format(response_time) + "s)")
+                            if not rr:
+                                smtp_log_raw(worker_id, worker_ip, prov, "🔌 CONEXÃO FECHADA (RCPT vazio) - Provável Rate Limit/Bloqueio")
+                                res["smtp_4xx"] += 1
+                                with GLOBAL["stats_lock"]:
+                                    GLOBAL["smtp_4xx"] += 1
+                                with GLOBAL["cooldown_lock"]:
+                                    GLOBAL["provedor_cooldown"][prov] = time.time() + REPUTATION_COOLDOWN_SECONDS
+                                rcpt_erro_fatal = True
+                                prover_abort = True
+                                break
                             if rr:
                                 smtp_code = 0
                                 try:
@@ -3595,6 +3632,12 @@ def enviar_para_provedor(task):
                                         with GLOBAL["stats_lock"]:
                                             GLOBAL["smtp_user_unknown"] += 1
                                         salvar_unknown(em, prov)
+                                        dominio_dest = em.split("@")[-1]
+                                        with GLOBAL["domain_blacklist_lock"]:
+                                            GLOBAL["domain_rejection_counts"][dominio_dest] = GLOBAL["domain_rejection_counts"].get(dominio_dest, 0) + 1
+                                            if GLOBAL["domain_rejection_counts"][dominio_dest] >= DOMAIN_BLACKLIST_THRESHOLD:
+                                                GLOBAL["domain_blacklist"][dominio_dest] = time.time() + 3600
+                                                smtp_log_raw(worker_id, worker_ip, prov, "🛑 DOMAIN BLACKLIST: " + dominio_dest + " banido por 1h (muitos 550)")
                                     elif classe == "GREYLIST":
                                         res["smtp_4xx"] += 1
                                         with GLOBAL["stats_lock"]:
@@ -3627,6 +3670,8 @@ def enviar_para_provedor(task):
                                         res["rejeitados"] += 1
                                         with GLOBAL["stats_lock"]:
                                             GLOBAL["smtp_rejeitados"] += 1
+                                        with GLOBAL["cooldown_lock"]:
+                                            GLOBAL["provedor_cooldown"][prov] = time.time() + REPUTATION_COOLDOWN_SECONDS
                                         rcpt_erro_fatal = True
                                         prover_abort = True
                                         break
@@ -3870,6 +3915,11 @@ def worker_loop(worker_ctx, mxs, contas, html_base):
                 if identity_reached_limit(identity_id):
                     smtp_log_raw(worker_id, worker_ip, prov, "IDENTIDADE " + identity_id + " ATINGIU LIMITE GLOBAL - WORKER A TERMINAR")
                     break
+                
+                with GLOBAL["cooldown_lock"]:
+                    if GLOBAL["provedor_cooldown"].get(prov, 0) > time.time():
+                        continue
+                
                 with GLOBAL["orcamento_lock"]:
                     orc_ip = GLOBAL["orcamento_por_ip"].get(worker_ip, {})
                     if orc_ip.get(prov, 0) < IP_BUDGET_POR_PROVEDOR and not resultado.get("concluido"):
@@ -4348,7 +4398,7 @@ def main():
     time.sleep(1)
     dizer("VERISCOPE V23.12 HEADLESS [" + execution_id + "]")
     dizer("ARQUITETURA: IPs Primários + SMTP Pool + Validação Outbound + 110 Identidades")
-    dizer("[V23.12] C1:MAIL FROM fix | C2:recv_smtp fix | C3:SMTP probe | C5:time-per-job | C6:11 VPS | C7:Banner Multi-linha | C8:Circuit Breaker | C9:Abort 554 | C10:Syntax Fix")
+    dizer("[V23.12] C1:Mail From 2115 | C2:Domain Blacklist | C3:Reputation Cooldown 30min | C4:Batch Size Fix | C5:UK Download Fix")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
     baixar_ficheiros_campanha()
     contas = []
