@@ -3456,7 +3456,7 @@ def enviar_para_provedor(task):
     conta_idx = random.randint(0, max(0, len(contas_pool) - 1))
     meta_janela = max(50, META_ACEITES_POR_PROVEDOR // max(1, len(GLOBAL.get("workers", [1]))))
     
-        prover_abort = False
+    prover_abort = False
     conn_fails_seguidos = 0
     try:
         while res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop") and not prover_abort:
