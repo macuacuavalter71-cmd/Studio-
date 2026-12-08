@@ -1179,12 +1179,20 @@ def render_dashboard_text():
         raw_up = GLOBAL.get("smtp_raw_uploads", 0)
         provs_conc = GLOBAL["provs_concluidos"]
         prov_tot_env = GLOBAL["prov_total_envio"]
-        rate = aceites / el
+                rate = aceites / el
         taxa_total = aceites / max(1, tentativas) * 100
-        disco = espaco_disco_livre_gb()
-        disco_str = ("{:.0f}GB".format(disco)) if disco >= 0 else "?"
-        modo = "REC" if GLOBAL.get("modo_recuperacao") else "NEW"
-        greylist_pend = 0
+    disco = espaco_disco_livre_gb()
+    disco_str = ("{:.0f}GB".format(disco)) if disco >= 0 else "?"
+    modo = "REC" if GLOBAL.get("modo_recuperacao") else "NEW"
+    greylist_pend = 0
+    try:
+        with GLOBAL["greylist_lock"]:
+            agora = time.time()
+            for _prov, itens in GLOBAL.get("greylist_queue", {}).items():
+                greylist_pend += sum(1 for it in itens if it.get("retry_em", 0) > agora)
+    except Exception:
+        pass
+    with GLOBAL["aceites_lock"]:
         try:
             with GLOBAL["greylist_lock"]:
                 agora = time.time()
