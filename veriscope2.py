@@ -1179,7 +1179,7 @@ def render_dashboard_text():
         raw_up = GLOBAL.get("smtp_raw_uploads", 0)
         provs_conc = GLOBAL["provs_concluidos"]
         prov_tot_env = GLOBAL["prov_total_envio"]
-                rate = aceites / el
+        rate = aceites / el
         taxa_total = aceites / max(1, tentativas) * 100
     disco = espaco_disco_livre_gb()
     disco_str = ("{:.0f}GB".format(disco)) if disco >= 0 else "?"
