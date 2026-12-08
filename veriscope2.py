@@ -1026,12 +1026,39 @@ def fases_faltantes_para_envio():
 def fase_ja_completa(chave):
     return CHECKPOINT.fase_completa(chave)
 
-def espaco_disco_livre_gb(path="/content"):
+_DISCO_CACHE = {"val": -1.0, "ts": 0.0, "stall_logged": False}
+_DISCO_CACHE_LOCK = threading.Lock()
+_DISCO_PROBE_RUNNING = False
+
+def _statvfs_probe(path, out):
     try:
         st = os.statvfs(path)
-        return (st.f_bavail * st.f_frsize) / float(1024 ** 3)
+        out.append((st.f_bavail * st.f_frsize) / float(1024 ** 3))
     except Exception:
-        return -1.0
+        out.append(-1.0)
+
+def espaco_disco_livre_gb(path="/content"):
+    global _DISCO_PROBE_RUNNING
+    agora = time.time()
+    with _DISCO_CACHE_LOCK:
+        if _DISCO_PROBE_RUNNING or (agora - _DISCO_CACHE["ts"] < 30):
+            return _DISCO_CACHE["val"]
+        _DISCO_PROBE_RUNNING = True
+    out = []
+    t = threading.Thread(target=_statvfs_probe, args=(path, out), daemon=True)
+    t.start()
+    t.join(timeout=3)
+    if t.is_alive():
+        if not _DISCO_CACHE.get("stall_logged"):
+            _DISCO_CACHE["stall_logged"] = True
+            print("[WATCHDOG-DISCO] statvfs(" + str(path) + ") pendurado >3s (FUSE encravado) - dashboard usa cache, NAO bloqueia", flush=True)
+        return _DISCO_CACHE["val"]
+    with _DISCO_CACHE_LOCK:
+        _DISCO_PROBE_RUNNING = False
+        if out:
+            _DISCO_CACHE["val"] = out[0]
+        _DISCO_CACHE["ts"] = time.time()
+        return _DISCO_CACHE["val"]
 
 def mutar_url(url, email_recipient, identity_id):
     try:
