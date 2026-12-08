@@ -1,13 +1,11 @@
-name: VERISCOPE V23 - Operação Hydra
+name: colab_run   # mantém este nome — é o que trigger_next_run() do .py dispara
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 */6 * * *'   # opcional: ajusta ou remove se só quiseres o auto-restart
 
-# 🔒 GARANTE APENAS 1 RUN POR VEZ
-# Se já existir uma run ativa, as novas ficam em fila (queued) até a anterior terminar.
-# Não cancela a execução em curso.
+# Garante apenas 1 run ativa por vez; novas runs ficam em fila
 concurrency:
   group: veriscope-single-run
   cancel-in-progress: false
@@ -15,12 +13,12 @@ concurrency:
 jobs:
   enviar:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
-    
+    timeout-minutes: 360
+
     env:
       PYTHONUNBUFFERED: "1"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_PAT: ${{ secrets.GITHUB_PAT }}
       GITHUB_REPOSITORY: ${{ github.repository }}
 
     steps:
@@ -32,114 +30,52 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Instalar Google Colab CLI e dependências
+      - name: Criar /content (caminhos hardcoded no .py)
+        run: |
+          sudo mkdir -p /content
+          sudo chown -R "$USER:$USER" /content
+
+      - name: Liberar espaço em disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/lib/jvm /opt/hostedtoolcache/codeql
+          df -h /content
+
+      - name: Instalar dependências
         run: |
           python -m pip install --upgrade pip
-          pip install -q google-colab-cli requests dnspython dkimpy cryptography pandas pyarrow huggingface_hub psutil pysocks paramiko
+          pip install -q requests dnspython dkimpy cryptography pandas pyarrow huggingface_hub psutil pysocks paramiko
 
-      - name: Restaurar credenciais Colab
-        env:
-          COLAB_TOKEN_JSON: '{"token": "ya29.a0AehfTOnT-bpLFPb1hwfdDrUlFXgzRKzgy2JWPhLr7pCHuDEKx0pigceIIcfBqe2qhIYCa6WGLoSftIlWCtVVnMKmK0GKKCMLLjwlbhOQIatq8iHm9_RmEZBV2J6AYSx1r0M-W6dF3WGa4JfHkn0u_RDou96Vv__vvZxEzRbW7fzB9p7EZgq_J7wf9fHqR_SvqqSRDb8aCgYKAQASARQSFQHGX2MiyuuzZy8i7XV0v1nQqyVHsQ0206", "refresh_token": "1//04LtHWplmfl6VCgYIARAAGAQSNwF-L9Irg5ffVeGPbmbVBKv7H22rSbGNHmb_5OZRDihoSvsitKIlgu_mnvrR8rK157V2c9V6Lyc", "token_uri": "https://oauth2.googleapis.com/token", "client_id": "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com", "client_secret": "d-FL95Q19q7MQmFpd7hHD0Ty", "scopes": ["openid", "https://www.googleapis.com/auth/userinfo.profile", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/colaboratory", "https://www.googleapis.com/auth/drive.file"], "universe_domain": "googleapis.com", "account": "", "expiry": "2026-11-05T10:32:53Z"}'
+      - name: Verificar que o script existe
         run: |
-          mkdir -p ~/.config/colab-cli
-          printf '%s' "$COLAB_TOKEN_JSON" > ~/.config/colab-cli/token.json
-          chmod 600 ~/.config/colab-cli/token.json
-          echo "✅ Token gravado ($(wc -c < ~/.config/colab-cli/token.json) bytes)"
+          if [ ! -f "veriscope2.py" ]; then
+            echo "[ERRO] veriscope2.py não encontrado no repositório!"
+            ls -la
+            exit 1
+          fi
 
-      - name: Verificar credenciais
-        run: |
-          echo "=== Token file ==="
-          ls -la ~/.config/colab-cli/token.json
-          echo "=== JSON válido? ==="
-          python -c "import json; d=json.load(open('$HOME/.config/colab-cli/token.json')); print('OK, keys:', list(d.keys()))"
+      - name: Executar Veriscope V23 (direto, sem Colab)
+        run: python -u veriscope2.py
 
-      - name: Build combined.py com secrets injetados
-        run: |
-          python - <<'PY'
-          import os, json, textwrap, sys
-          
-          if not os.path.exists("veriscope2.py"):
-              print("[ERRO] veriscope2.py não encontrado no repositório!")
-              print("Ficheiros presentes:", os.listdir("."))
-              sys.exit(1)
-          
-          with open("veriscope2.py", "r", encoding="utf-8") as f:
-              original = f.read()
-          
-          hf_token = os.environ.get("HF_TOKEN", "")
-          gh_pat = os.environ.get("GITHUB_PAT", "")
-          gh_repo = os.environ.get("GITHUB_REPOSITORY", "")
-          
-          wrapper = textwrap.dedent(f"""\
-              import os, sys
-              print("=" * 70, flush=True)
-              print("[WRAPPER] A inicializar ambiente...", flush=True)
-              os.environ['HF_TOKEN'] = {json.dumps(hf_token)}
-              os.environ['GITHUB_PAT'] = {json.dumps(gh_pat)}
-              os.environ['GITHUB_REPOSITORY'] = {json.dumps(gh_repo)}
-              print("[WRAPPER] HF_TOKEN prefix:", (os.environ.get('HF_TOKEN','')[:8]+'...') if os.environ.get('HF_TOKEN') else 'VAZIO', flush=True)
-              print("[WRAPPER] GITHUB_REPOSITORY:", os.environ.get('GITHUB_REPOSITORY'), flush=True)
-              print("=" * 70, flush=True)
-              sys.stdout.flush()
-          """)
-          
-          with open("combined.py", "w", encoding="utf-8") as f:
-              f.write(wrapper)
-              f.write(original)
-          
-          print(f"[OK] combined.py criado com {os.path.getsize('combined.py')} bytes")
-          PY
-
-      - name: Criar sessão no Colab
-        run: colab --auth oauth2 new -s veriscope-job
-        continue-on-error: true
-
-      - name: Executar Veriscope V23 no Colab (5h40m)
-        run: colab --auth oauth2 exec -s veriscope-job --timeout 21000 -f combined.py
-        timeout-minutes: 350
-        continue-on-error: true
-
-      - name: Mostrar logs completos da sessão
-        if: always()
-        run: |
-          colab --auth oauth2 log -s veriscope-job -o log.md || true
-          echo "=== INÍCIO DOS LOGS ==="
-          cat log.md || echo "(sem logs)"
-          echo "=== FIM DOS LOGS ==="
-
-      - name: Desligar VM do Colab
-        if: always()
-        run: colab --auth oauth2 stop -s veriscope-job || true
-
-      # 🔄 NOVO STEP: AUTO-RESTART - Dispara a próxima run ao terminar
-      - name: 🔄 Trigger next run (auto-restart)
+      - name: Trigger next run (fallback, se o .py não tiver disparado)
         if: always()
         env:
-          # IMPORTANTE: usar um PAT pessoal (não o GITHUB_TOKEN padrão)
-          # O GITHUB_TOKEN padrão NÃO dispara novos workflows (anti-loop)
           TRIGGER_PAT: ${{ secrets.TRIGGER_PAT }}
         run: |
           echo "=== Run terminada. A preparar próxima execução... ==="
-          echo "Repositório: ${{ github.repository }}"
-          echo "Run ID atual: ${{ github.run_id }}"
-          
-          # Aguarda 30s para dar tempo de libertar recursos
           sleep 30
-          
+
           if [ -z "$TRIGGER_PAT" ]; then
             echo "⚠️ TRIGGER_PAT não configurado - skip auto-restart"
-            echo "Adiciona o secret 'TRIGGER_PAT' no repositório (PAT pessoal com permissão 'repo' + 'workflow')"
             exit 0
           fi
-          
-          echo "🚀 A disparar próxima run via workflow_dispatch..."
+
           HTTP_CODE=$(curl -s -o /tmp/resp.txt -w "%{http_code}" \
             -X POST \
             -H "Authorization: token $TRIGGER_PAT" \
             -H "Accept: application/vnd.github.v3+json" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/$(basename ${{ github.workflow }}.yml)/dispatches" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/colab_run.yml/dispatches" \
             -d '{"ref":"main"}')
-          
+
           echo "HTTP Status: $HTTP_CODE"
           if [ "$HTTP_CODE" = "204" ] || [ "$HTTP_CODE" = "200" ]; then
             echo "✅ Próxima run disparada com sucesso!"
