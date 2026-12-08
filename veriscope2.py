@@ -233,8 +233,8 @@ DESEC_TOKENS_ALL = [
     "oMKThgLxaoSRF8nGS6iCi1vN9yqo", "4Yamfr48koi4RbzTEJjMLKhqWopG",
 ]
 
-BASE_LOCAL = "/content/campaign_v23_0"
-DIR_EMAILS = "/content/emails_db"
+BASE_LOCAL = "/tmp/campaign_v23_0"
+DIR_EMAILS = "/tmp/emails_db"
 DIR_AUDIT = os.path.join(BASE_LOCAL, "audit")
 DIR_PROXIES = "/content/proxies"
 DIR_ARACLOUD = "/content/aracloud"
@@ -243,9 +243,9 @@ DIR_REPO = "/content/trader_repo"
 PROXY_STATE_FILE = os.path.join(BASE_LOCAL, "proxy_state.json")
 UNKNOWN_FILE_LOCAL = os.path.join(BASE_LOCAL, "user_unknowns_acumulado.csv")
 MAIL_FROM_FILE_LOCAL = "mail_from_alex_liquidity_alert_2115.txt"
-SAIDA_ACEITES = "/content/aceites_finais.csv"
-SAIDA_UNKNOWN = "/content/user_unknowns_final.csv"
-SAIDA_REJEICAOES = "/content/rejeicoes_finais.csv"
+SAIDA_ACEITES = "/tmp/aceites_finais.csv"
+SAIDA_UNKNOWN = "/tmp/user_unknowns_final.csv"
+SAIDA_REJEICAOES = "/tmp/rejeicoes_finais.csv"
 DESEC_LOG = os.path.join(BASE_LOCAL, "desec_requests.log")
 SMTP_RAW_LOG = os.path.join(LOG_DIR, "smtp_raw.txt")
 
