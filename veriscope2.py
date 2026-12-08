@@ -2,13 +2,10 @@
 """
 VERISCOPE V23.13 - ARQUITETURA HEADLESS (COLAB CLI + GITHUB ACTIONS)
 PARALELISMO HIERÁRQUICO: 11 IPs Primários Aracloud | 110 Identidades | Bulk DNS
-CORREÇÕES CRÍTICAS V23.13 (Limite de 2000 POR PROVEDOR + Fixes V23.12):
-[C1] FIX: Validação do 2º EHLO pós-STARTTLS (Evita enviar MAIL FROM em conexão morta)
-[C2] FIX: Tratamento de Respostas Vazias [] (Drop de conexão por Rate Limit/Bloqueio)
-[C3] FIX: Cooldown Global de Provedores (Impede loop infinito de reconexão em servidores que dão Drop)
-[C4] FIX: Circuit Breaker real (Provedores com <1% de aceite são banidos da fila do worker)
-[C5] FIX: Indentação rigorosa do try/except em enviar_para_provedor (Resolve SyntaxError)
-[V23.13] Limite de 2000 emails por par (Identidade + Provedor) em vez de total por identidade.
+CORREÇÕES CRÍTICAS V23.13 + FIX DEADLOCK (RLock + Watchdog):
+[C1-C5] Fixes V23.12
+[V23.13] Limite de 2000 emails por par (Identidade + Provedor)
+[DEADLOCK FIX] RLock para stats_lock, fix greylist nested lock, watchdog faulthandler
 """
 import os
 import sys
@@ -619,7 +616,7 @@ def reset_global_state():
     GLOBAL.clear()
     GLOBAL.update({
         "exec_id": execution_id, "monitor_running": True, "start_time": time.time(),
-        "log_buffer": deque(maxlen=12), "stats_lock": threading.Lock(), "emergency_stop": False,
+        "log_buffer": deque(maxlen=12), "stats_lock": threading.RLock(), "emergency_stop": False,
         "ip_colab": None, "fase_atual": "INICIO", "fase_inicio": time.time(), "fases": {},
         "pq_total": 0, "pq_downloaded": 0, "pq_falhados": 0,
         "prov_total": 0, "prov_processed": 0, "emails_read": 0, "mx_found": 0,
@@ -1157,14 +1154,14 @@ def render_dashboard_text():
         disco = espaco_disco_livre_gb()
         disco_str = ("{:.0f}GB".format(disco)) if disco >= 0 else "?"
         modo = "REC" if GLOBAL.get("modo_recuperacao") else "NEW"
-        greylist_pend = 0
-        try:
-            with GLOBAL["greylist_lock"]:
-                agora = time.time()
-                for _prov, itens in GLOBAL.get("greylist_queue", {}).items():
-                    greylist_pend += sum(1 for it in itens if it.get("retry_em", 0) > agora)
-        except Exception:
-            pass
+    greylist_pend = 0
+    try:
+        with GLOBAL["greylist_lock"]:
+            agora = time.time()
+            for _prov, itens in GLOBAL.get("greylist_queue", {}).items():
+                greylist_pend += sum(1 for it in itens if it.get("retry_em", 0) > agora)
+    except Exception:
+        pass
     with GLOBAL["aceites_lock"]:
         aceites_reg_count = len(GLOBAL.get("aceites_emails", set()))
     with GLOBAL["user_unknowns_lock"]:
@@ -1313,6 +1310,21 @@ def watchdog_handshake():
             dizer("🚨   Ver " + SMTP_RAW_LOG)
         elif tent > 0:
             avisado = False
+
+def watchdog_deadlock():
+    import faulthandler, io
+    dizer("[WATCHDOG] Thread anti-deadlock iniciada (dump de stacks a cada 10 min)")
+    while GLOBAL.get("monitor_running"):
+        time.sleep(600)
+        try:
+            buf = io.StringIO()
+            faulthandler.dump_traceback(file=buf, all_threads=True)
+            texto = buf.getvalue()
+            debug_log("WATCHDOG STACK DUMP (all threads):\n" + texto[:30000])
+            if "acquire" in texto:
+                dizer("🚨 [WATCHDOG] Threads bloqueadas em lock detectadas - stack dump em " + str(DEBUG_LOG))
+        except Exception as e:
+            debug_log("watchdog_deadlock: " + str(e))
 
 def check_stop_file():
     if os.path.exists(STOP_FILE):
@@ -3751,17 +3763,19 @@ def enviar_para_provedor(task):
 
                     if greylist_batch:
                         for em_gl in greylist_batch:
+                            _abandonar_gl = False
                             with GLOBAL["stats_lock"]:
                                 prev_gl = GLOBAL.setdefault("greylist_attempts_map", {}).get((prov, em_gl), 0)
                                 new_tent = prev_gl + 1
                                 if new_tent > MAX_RETRY_ATTEMPTS:
-                                    with GLOBAL["stats_lock"]:
-                                        GLOBAL["smtp_abandonados"] += 1
-                                        GLOBAL["greylist_attempts_map"].pop((prov, em_gl), None)
-                                    smtp_log("ABANDONADO (greylist max " + str(new_tent) + "): " + em_gl + " para " + prov)
-                                    continue
-                                with GLOBAL["stats_lock"]:
+                                    GLOBAL["smtp_abandonados"] += 1
+                                    GLOBAL["greylist_attempts_map"].pop((prov, em_gl), None)
+                                    _abandonar_gl = True
+                                else:
                                     GLOBAL["greylist_attempts_map"][(prov, em_gl)] = new_tent
+                            if _abandonar_gl:
+                                smtp_log("ABANDONADO (greylist max " + str(new_tent) + "): " + em_gl + " para " + prov)
+                                continue
                             adicionar_greylist(prov, [em_gl], tentativa=new_tent)
 
                     if too_many_detectado:
@@ -4468,6 +4482,7 @@ def main():
     threading.Thread(target=time_limit_watcher, daemon=True).start()
     threading.Thread(target=periodic_checkpoint_thread, daemon=True).start()
     threading.Thread(target=watchdog_handshake, daemon=True).start()
+    threading.Thread(target=watchdog_deadlock, daemon=True).start()
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
 
