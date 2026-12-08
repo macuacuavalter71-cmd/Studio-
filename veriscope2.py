@@ -3456,9 +3456,9 @@ def enviar_para_provedor(task):
     conta_idx = random.randint(0, max(0, len(contas_pool) - 1))
     meta_janela = max(50, META_ACEITES_POR_PROVEDOR // max(1, len(GLOBAL.get("workers", [1]))))
     
-    prover_abort = False
-conn_fails_seguidos = 0
-try:
+        prover_abort = False
+    conn_fails_seguidos = 0
+    try:
         while res["aceites"] < meta_janela and not GLOBAL.get("emergency_stop") and not prover_abort:
             if check_stop_file():
                 break
@@ -3522,21 +3522,21 @@ try:
                 if n_ips == 0:
                     aguardar_ips_aracloud(1, timeout_seg=120)
                 sock, mx_host, via = obter_socket_para_mx(mx_list, prov, worker_ctx)
-if sock is None:
-    res["erros"] += 1
-    conn_fails_seguidos += 1
-    with GLOBAL["stats_lock"]:
-        GLOBAL["smtp_erros"] += 1
-    if conn_fails_seguidos >= 20:
-        smtp_log_raw(worker_id, worker_ip, prov, "🛑 CONEXAO FALHOU " + str(conn_fails_seguidos) + "x seguidas - a abandonar provedor")
-        prover_abort = True
-        break
-    time.sleep(1.0)
-    continue
+                if sock is None:
+                    res["erros"] += 1
+                    conn_fails_seguidos += 1
+                    with GLOBAL["stats_lock"]:
+                        GLOBAL["smtp_erros"] += 1
+                    if conn_fails_seguidos >= 20:
+                        smtp_log_raw(worker_id, worker_ip, prov, "🛑 CONEXAO FALHOU " + str(conn_fails_seguidos) + "x seguidas - a abandonar provedor")
+                        prover_abort = True
+                        break
+                    time.sleep(1.0)
+                    continue
                 conn_fails_seguidos = 0
-with GLOBAL["stats_lock"]:
-    GLOBAL["smtp_conexoes"] += 1
-conta_idx += 1
+                with GLOBAL["stats_lock"]:
+                    GLOBAL["smtp_conexoes"] += 1
+                conta_idx += 1
                 pode, espera = RATE_CTRL.pode_enviar(conta["identity_id"], prov)
                 if not pode and espera > 0:
                     time.sleep(min(espera, 5.0))
