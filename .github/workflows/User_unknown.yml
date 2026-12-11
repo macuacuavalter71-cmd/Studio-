@@ -1,0 +1,153 @@
+name: veriscope_validator_unknown_hunter
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'  # A cada 6 horas (ajustável)
+
+concurrency:
+  group: validator-unknown-hunter
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: '3.10'
+  COLAB_TIMEOUT_MINUTES: 340  # 5h40m (limite de segurança do Colab)
+
+jobs:
+  run-validator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 🐍 Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: 📦 Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -q \
+            requests \
+            dnspython \
+            cryptography \
+            pandas \
+            pyarrow \
+            huggingface_hub \
+            psutil \
+            paramiko \
+            pysocks
+
+      - name: 🔐 Prepare secrets
+        run: |
+          mkdir -p /tmp/validator_env
+          echo "HF_TOKEN=${{ secrets.HF_TOKEN }}" > /tmp/validator_env/secrets.env
+          echo "GITHUB_PAT=${{ secrets.GITHUB_TOKEN }}" >> /tmp/validator_env/secrets.env
+          echo "GITHUB_REPOSITORY=${{ github.repository }}" >> /tmp/validator_env/secrets.env
+          
+          # Máscara de segurança
+          echo "::add-mask::${{ secrets.HF_TOKEN }}"
+
+      - name: 📥 Download validator script from HF
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -c "
+          import os
+          from huggingface_hub import hf_hub_download
+          token = os.environ['HF_TOKEN']
+          local = hf_hub_download(
+              repo_id='Valter3B/Campaign_Logs',
+              filename='scripts/veriscope_validator_unknown_hunter.py',
+              repo_type='dataset',
+              token=token,
+              force_download=True
+          )
+          import shutil
+          shutil.copy(local, 'validator.py')
+          print('✅ Script baixado do HuggingFace')
+          "
+
+      - name: 🚀 Run Validator (USER_UNKNOWN HUNTER)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PYTHONUNBUFFERED: "1"
+          HF_HUB_DISABLE_PROGRESS_BARS: "1"
+          TQDM_DISABLE: "1"
+        run: |
+          echo "=========================================="
+          echo "🎯 VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER"
+          echo "=========================================="
+          echo "Início: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo "Repositório: ${{ github.repository }}"
+          echo "Run ID: ${{ github.run_id }}"
+          echo "=========================================="
+          
+          # Executar com timeout de segurança
+          timeout $(( ${{ env.COLAB_TIMEOUT_MINUTES }} * 60 )) python validator.py || EXIT_CODE=$?
+          
+          if [ "${EXIT_CODE:-0}" -eq 124 ]; then
+            echo "⏱️ Timeout atingido (${COLAB_TIMEOUT_MINUTES}min) - ciclo completo"
+          elif [ "${EXIT_CODE:-0}" -ne 0 ]; then
+            echo "❌ Script terminou com código: ${EXIT_CODE}"
+          else
+            echo "✅ Script terminou com sucesso"
+          fi
+
+      - name: 📤 Upload logs as artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validator-logs-${{ github.run_id }}
+          path: |
+            /content/campaign_validator/logs/*.log
+            /content/campaign_validator/*.csv
+            /content/campaign_validator/*.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: 🔄 Trigger next run (auto-restart)
+        if: always() && !cancelled()
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python -c "
+          import os, requests, sys
+          pat = os.environ.get('GITHUB_PAT')
+          repo = os.environ.get('GITHUB_REPOSITORY')
+          if not pat or not repo:
+              print('⚠️ Sem PAT ou REPO - skip auto-restart')
+              sys.exit(0)
+          url = f'https://api.github.com/repos/{repo}/actions/workflows/veriscope_validator_unknown_hunter.yml/dispatches'
+          headers = {'Authorization': f'token {pat}', 'Accept': 'application/vnd.github.v3+json'}
+          try:
+              r = requests.post(url, headers=headers, json={'ref': 'main'}, timeout=30)
+              if r.status_code in (200, 204):
+                  print('✅ Próxima run agendada com sucesso')
+              else:
+                  print(f'⚠️ Falha HTTP {r.status_code}: {r.text[:100]}')
+          except Exception as e:
+              print(f'⚠️ Exceção: {str(e)[:100]}')
+          "
+
+      - name: 📊 Summary
+        if: always()
+        run: |
+          echo "## 🎯 VERISCOPE VALIDATOR - Resumo" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Run ID**: ${{ github.run_id }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Início**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+          echo "- **Fim**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📁 Artefactos" >> $GITHUB_STEP_SUMMARY
+          echo "- Logs disponíveis em: Actions → esta run → Artifacts" >> $GITHUB_STEP_SUMMARY
+          echo "- USER_UNKNOWNs acumulados: HuggingFace \`Valter3B/Campaign_Logs/blacklists/user_unknowns_acumulado.csv\`" >> $GITHUB_STEP_SUMMARY
