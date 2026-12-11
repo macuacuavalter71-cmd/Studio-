@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-TURBO
-OBJETIVO: Identificar USER_UNKNOWNs em massa usando SMTP PIPELINING.
-VELOCIDADE: Envia batches de até 2000+ RCPTs numa única rajada (Pipelining).
-CHECKPOINT: Salva offsets e blacklists a cada 10 min e no fim para o GitHub Actions continuar.
+VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-FINAL
+OBJETIVO: Identificar USER_UNKNOWNs via SMTP Verification (SEM envio de DATA)
+VELOCIDADE: Pipelining SMTP + RCPTs Inteligentes por provedor
+CHECKPOINT: Salva offsets e blacklists para continuação no GitHub Actions
 """
 import os, sys, ssl, time, socket, json, ipaddress, subprocess, re, csv, shutil, random, threading, traceback, glob, gc
 from datetime import datetime, timezone
@@ -65,7 +65,7 @@ LOG_FILE = os.path.join(LOG_DIR, "validator.log")
 SMTP_RAW_LOG = os.path.join(LOG_DIR, "smtp_raw.txt")
 
 STOP_FILE = "/tmp/veriscope_stop"
-MAX_EXECUTION_SECONDS = 5 * 3600 + 30 * 60  # 5h30m (Margem de segurança para o limite de 5h40m do GH Actions)
+MAX_EXECUTION_SECONDS = 5 * 3600 + 30 * 60  # 5h30m
 
 GLOBAL_HF_SEMAPHORE = threading.Semaphore(16)
 GLOBAL_FILEWRITE_SEMAPHORE = threading.Semaphore(32)
@@ -461,10 +461,13 @@ class AracloudManager:
     def inicializar(self):
         dizer("🚀 A inicializar Aracloud...")
         creds = self._carregar_credenciais_hf()
+        dizer(f"  Credenciais encontradas: {len(creds)} contas")
         total_ips = 0
         for nome, dados in creds.items():
             if GLOBAL.get("emergency_stop"): break
-            if not self._autenticar(nome, dados["cred"]): continue
+            if not self._autenticar(nome, dados["cred"]): 
+                dizer(f"  ⚠️ {nome}: falha autenticação")
+                continue
             comp_url = self.compute_urls.get(nome)
             if not comp_url: continue
             try:
@@ -483,7 +486,8 @@ class AracloudManager:
                     total_ips += 1
                     dizer(f"  ✅ IP {ip} ({nome}) conectado via SSH")
                     break
-            except: pass
+            except Exception as e:
+                dizer(f"  ⚠️ {nome}: {str(e)[:80]}")
         return total_ips
 
 # --- DOWNLOAD DE EMAILS ---
@@ -492,7 +496,9 @@ def baixar_emails_provedores(provedores):
     os.makedirs(DIR_EMAILS, exist_ok=True); os.makedirs(DIR_REPO, exist_ok=True)
     try:
         snapshot_download(repo_id=HF_TRADER_REPO, repo_type="dataset", token=HF_TOKEN, allow_patterns=["Trader_Emails/**/*.parquet"], local_dir=DIR_REPO, max_workers=16)
-    except: pass
+        dizer(f"  ✅ Snapshot baixado em {DIR_REPO}")
+    except Exception as e:
+        dizer(f"  ⚠️ Snapshot falhou: {str(e)[:100]}")
 
     for prov in provedores:
         path_txt = os.path.join(DIR_EMAILS, prov + ".txt")
@@ -509,6 +515,7 @@ def baixar_emails_provedores(provedores):
         if emails:
             with open(path_txt, "w", encoding="utf-8") as f: f.write("\n".join(emails))
             GLOBAL["emails_read"] += len(emails)
+            dizer(f"    ✅ {prov}: {len(emails):,} emails extraídos")
 
 # --- VALIDAÇÃO SMTP (PIPELINING TURBO) ---
 def validar_batch_emails(worker_ctx, provedor, mx_host, batch_emails):
@@ -654,7 +661,7 @@ def main():
     os.makedirs(LOG_DIR, exist_ok=True); os.makedirs(BASE_LOCAL, exist_ok=True); os.makedirs(DIR_EMAILS, exist_ok=True)
     
     dizer("="*70)
-    dizer("VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-TURBO")
+    dizer("VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-FINAL")
     dizer(f"EXEC_ID: {execution_id} | BASE_DIR: {BASE_DIR}")
     dizer("="*70)
     
@@ -717,7 +724,7 @@ def main():
         
     GLOBAL["monitor_running"] = False
     dizer("🏁 A guardar estado final...")
-    time.sleep(6) # Espera o buffer escrever
+    time.sleep(6)
     upload_checkpoints_hf()
     dizer(f"✅ Total de USER_UNKNOWN encontrados: {len(GLOBAL['user_unknowns']):,}")
     dizer("FIM DA EXECUÇÃO")
