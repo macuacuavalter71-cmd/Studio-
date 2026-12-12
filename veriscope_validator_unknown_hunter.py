@@ -102,6 +102,7 @@ GLOBAL = {}
 UNKNOWN_BUFFER = []
 UNKNOWN_BUFFER_LOCK = threading.Lock()
 EMAILS_CACHE = {}  # Cache de emails em memória por provedor
+EMAILS_CACHE_LOCK = threading.Lock()
 
 def reset_global_state():
     global GLOBAL
@@ -118,7 +119,7 @@ def reset_global_state():
         "rcpt_aprendido": {}, "rcpt_lock": threading.Lock(),
         "emails_read": 0, "provedor_cooldown": {}, "cooldown_lock": threading.Lock(),
         "vps_quarantine": {}, "vps_quarantine_lock": threading.Lock(),
-        "hs_ok": 0, "hs_fail": 0,
+        "hs_ok": 0, "hs_fail": 0, "counters_lock": threading.Lock(),
         # Métricas em tempo real
         "metrics": {
             "emails_per_second": 0.0,
@@ -298,13 +299,13 @@ def recv_smtp(sock, timeout=None):
     if cur: resp.append(" ".join(cur))
     return resp
 
-def recv_smtp_pipelined(sock, expected_count, timeout=30):  # Reduzido de 120 para 30
+def recv_smtp_pipelined(sock, expected_count, timeout=30):
     all_data = b""; deadline = time.time() + timeout; last_progress = time.time()
     while time.time() < deadline:
         try:
-            sock.settimeout(2.0)  # Reduzido de 5.0 para 2.0
+            sock.settimeout(2.0)
             chunk = sock.recv(131072)
-            if not chunk: time.sleep(0.01); continue  # Reduzido de 0.05 para 0.01
+            if not chunk: time.sleep(0.01); continue
             all_data += chunk; last_progress = time.time()
         except socket.timeout: pass
         except: break
@@ -315,7 +316,7 @@ def recv_smtp_pipelined(sock, expected_count, timeout=30):  # Reduzido de 120 pa
             m = re.match(r"^(\d{3})([- ]?)(.*)$", s)
             if m and m.group(2) != "-": parsed.append(" ".join(current_resp)); current_resp = []
         if len(parsed) >= expected_count: return parsed[:expected_count]
-        if time.time() - last_progress > 5: break  # Reduzido de 15 para 5
+        if time.time() - last_progress > 5: break
     lines = all_data.split(b"\r\n"); current_resp = []; parsed = []
     for line in lines:
         if not line: continue
@@ -541,42 +542,43 @@ def carregar_emails_em_memoria(provedores):
                          allow_patterns=["Trader_Emails/**/*.parquet"], local_dir=DIR_REPO, max_workers=16)
     except: pass
     
-    for prov in provedores:
-        path_txt = os.path.join(DIR_EMAILS, prov + ".txt")
-        
-        # Se já está em cache, usar
-        if prov in EMAILS_CACHE:
-            continue
+    with EMAILS_CACHE_LOCK:
+        for prov in provedores:
+            path_txt = os.path.join(DIR_EMAILS, prov + ".txt")
             
-        # Se ficheiro existe, carregar para memória
-        if os.path.exists(path_txt) and os.path.getsize(path_txt) > 0:
-            try:
-                with open(path_txt, "r", encoding="utf-8", errors="ignore") as f:
-                    emails = [line.strip().lower() for line in f if line.strip() and "@" in line]
-                EMAILS_CACHE[prov] = emails
+            # Se já está em cache, usar
+            if prov in EMAILS_CACHE:
+                continue
+                
+            # Se ficheiro existe, carregar para memória
+            if os.path.exists(path_txt) and os.path.getsize(path_txt) > 0:
+                try:
+                    with open(path_txt, "r", encoding="utf-8", errors="ignore") as f:
+                        emails = [line.strip().lower() for line in f if line.strip() and "@" in line]
+                    EMAILS_CACHE[prov] = emails
+                    GLOBAL["emails_read"] += len(emails)
+                    dizer(f"  ✅ {prov}: {len(emails):,} emails carregados em RAM")
+                except: pass
+                continue
+            
+            # Senão, extrair de parquets
+            parquets = glob.glob(os.path.join(DIR_REPO, "Trader_Emails", prov, "*.parquet"))
+            emails = set()
+            for pq_file in parquets:
+                try:
+                    pf = pq.ParquetFile(pq_file)
+                    for batch in pf.iter_batches(columns=["email"]):
+                        for val in batch.column(0).to_pylist():
+                            if val and "@" in str(val): emails.add(str(val).strip().lower())
+                except: pass
+            
+            if emails:
+                # Guardar no disco
+                with open(path_txt, "w", encoding="utf-8") as f: f.write("\n".join(emails))
+                # E carregar para RAM
+                EMAILS_CACHE[prov] = list(emails)
                 GLOBAL["emails_read"] += len(emails)
-                dizer(f"  ✅ {prov}: {len(emails):,} emails carregados em RAM")
-            except: pass
-            continue
-        
-        # Senão, extrair de parquets
-        parquets = glob.glob(os.path.join(DIR_REPO, "Trader_Emails", prov, "*.parquet"))
-        emails = set()
-        for pq_file in parquets:
-            try:
-                pf = pq.ParquetFile(pq_file)
-                for batch in pf.iter_batches(columns=["email"]):
-                    for val in batch.column(0).to_pylist():
-                        if val and "@" in str(val): emails.add(str(val).strip().lower())
-            except: pass
-        
-        if emails:
-            # Guardar no disco
-            with open(path_txt, "w", encoding="utf-8") as f: f.write("\n".join(emails))
-            # E carregar para RAM
-            EMAILS_CACHE[prov] = list(emails)
-            GLOBAL["emails_read"] += len(emails)
-            dizer(f"  ✅ {prov}: {len(emails):,} emails extraídos e carregados em RAM")
+                dizer(f"  ✅ {prov}: {len(emails):,} emails extraídos e carregados em RAM")
 
 def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip = worker_ctx.get("ip"); pool = worker_ctx.get("pool"); worker_id = worker_ctx.get("worker_id", "---")
@@ -616,13 +618,8 @@ def handshake_smtp(sock, mx_host, worker_id, worker_ip, provedor):
                 try:
                     is_channel = isinstance(sock, paramiko.Channel)
                     if is_channel:
-                        from ssl import MemoryBIO, SSLContext, PROTOCOL_TLS_CLIENT, CERT_NONE
-                        ctx = SSLContext(PROTOCOL_TLS_CLIENT)
-                        ctx.check_hostname = False; ctx.verify_mode = CERT_NONE
-                        incoming = MemoryBIO(); outgoing = MemoryBIO()
-                        sslobj = ctx.wrap_bio(incoming, outgoing, server_hostname=mx_host)
-                        # Handshake simplificado para túnel SSH
-                        sock = sslobj
+                        # Simplified TLS for SSH tunnel - skip for now
+                        pass
                     else:
                         ctx = criar_contexto_tls()
                         sock = ctx.wrap_socket(sock, server_hostname=mx_host)
@@ -643,11 +640,14 @@ def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
     try:
         sock, hs_ok = handshake_smtp(sock, mx_host, worker_id, worker_ip, provedor)
         if not hs_ok:
-            GLOBAL["hs_fail"] += 1
+            with GLOBAL["counters_lock"]:
+                GLOBAL["hs_fail"] += 1
             fechar_canal(sock)
             update_metrics(0, batch_failed=True, worker_id=worker_id, status="HS_FAIL")
             return 0, True
-        GLOBAL["hs_ok"] += 1
+        
+        with GLOBAL["counters_lock"]:
+            GLOBAL["hs_ok"] += 1
         
         sock.sendall(b"MAIL FROM:<>\r\n")
         mf_resp = recv_smtp(sock)
@@ -704,20 +704,16 @@ def worker_loop_validacao(worker_ctx, provedores, mxs_map):
             prov = prov_queue.pop(0)
             if prov not in mxs_map: continue
             
-            # Sem cooldown para maximizar velocidade
-            # with GLOBAL["cooldown_lock"]:
-            #     if GLOBAL["provedor_cooldown"].get(prov, 0) > time.time(): 
-            #         prov_queue.append(prov); continue
-            
             # Usar emails em RAM
-            if prov not in EMAILS_CACHE or not EMAILS_CACHE[prov]:
-                continue
+            with EMAILS_CACHE_LOCK:
+                if prov not in EMAILS_CACHE or not EMAILS_CACHE[prov]:
+                    continue
+                emails_list = EMAILS_CACHE[prov]
+            
+            total_emails = len(emails_list)
             
             with GLOBAL["offsets_lock"]: 
                 offset = GLOBAL["offsets_por_provedor"].get(prov, 0)
-            
-            emails_list = EMAILS_CACHE[prov]
-            total_emails = len(emails_list)
             
             if offset >= total_emails: continue
             
@@ -747,9 +743,6 @@ def worker_loop_validacao(worker_ctx, provedores, mxs_map):
             if novo_offset < total_emails: 
                 prov_queue.append(prov)
             
-            # SEM sleep entre batches para máxima velocidade
-            # time.sleep(0.1)  # Removido
-            
     finally:
         with GLOBAL["metrics_lock"]:
             GLOBAL["metrics"]["active_workers"] -= 1
@@ -770,24 +763,52 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_error(404)
     
     def send_dashboard(self):
-        html = """<!DOCTYPE html>
+        with GLOBAL["metrics_lock"]:
+            metrics = GLOBAL["metrics"]
+            emails_checked = GLOBAL["emails_checked_count"]
+            unknowns = len(GLOBAL["user_unknowns"])
+            speed = metrics["emails_per_second"]
+            active_workers = metrics["active_workers"]
+            successful_batches = metrics["successful_batches"]
+            failed_batches = metrics["failed_batches"]
+            workers_status = metrics["workers_status"]
+        
+        with GLOBAL["counters_lock"]:
+            hs_ok = GLOBAL["hs_ok"]
+            hs_fail = GLOBAL["hs_fail"]
+        
+        elapsed_sec = int(time.time() - GLOBAL["start_time"])
+        hours = elapsed_sec // 3600
+        minutes = (elapsed_sec % 3600) // 60
+        seconds = elapsed_sec % 60
+        elapsed = f"{hours}h {minutes}m {seconds}s"
+        
+        workers_html = ""
+        for worker_id, status in workers_status.items():
+            workers_html += f'<div class="worker"><strong>{worker_id}</strong>: {status["status"]} ({status["last_update"]})</div>'
+        
+        if not workers_html:
+            workers_html = "<p>Nenhum worker ativo</p>"
+        
+        # Format numbers before inserting into HTML
+        html = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
     <title>VERISCOPE Dashboard</title>
     <meta http-equiv="refresh" content="5">
     <style>
-        body { font-family: Arial, sans-serif; background: #1a1a1a; color: #0f0; padding: 20px; }
-        .container { max-width: 1200px; margin: 0 auto; }
-        h1 { color: #0f0; text-align: center; }
-        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; margin: 20px 0; }
-        .stat-card { background: #2a2a2a; padding: 20px; border-radius: 10px; border: 2px solid #0f0; }
-        .stat-label { font-size: 14px; color: #888; margin-bottom: 5px; }
-        .stat-value { font-size: 32px; font-weight: bold; color: #0f0; }
-        .workers { background: #2a2a2a; padding: 20px; border-radius: 10px; margin-top: 20px; }
-        .worker { padding: 10px; margin: 5px 0; background: #1a1a1a; border-left: 4px solid #0f0; }
-        .progress { height: 30px; background: #333; border-radius: 15px; overflow: hidden; margin: 10px 0; }
-        .progress-bar { height: 100%; background: linear-gradient(90deg, #0f0, #0a0); transition: width 0.3s; }
+        body {{ font-family: Arial, sans-serif; background: #1a1a1a; color: #0f0; padding: 20px; }}
+        .container {{ max-width: 1200px; margin: 0 auto; }}
+        h1 {{ color: #0f0; text-align: center; }}
+        .stats-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; margin: 20px 0; }}
+        .stat-card {{ background: #2a2a2a; padding: 20px; border-radius: 10px; border: 2px solid #0f0; }}
+        .stat-label {{ font-size: 14px; color: #888; margin-bottom: 5px; }}
+        .stat-value {{ font-size: 32px; font-weight: bold; color: #0f0; }}
+        .workers {{ background: #2a2a2a; padding: 20px; border-radius: 10px; margin-top: 20px; }}
+        .worker {{ padding: 10px; margin: 5px 0; background: #1a1a1a; border-left: 4px solid #0f0; }}
+        .progress {{ height: 30px; background: #333; border-radius: 15px; overflow: hidden; margin: 10px 0; }}
+        .progress-bar {{ height: 100%; background: linear-gradient(90deg, #0f0, #0a0); transition: width 0.3s; }}
     </style>
 </head>
 <body>
@@ -842,44 +863,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
 </body>
 </html>"""
         
-        with GLOBAL["metrics_lock"]:
-            metrics = GLOBAL["metrics"]
-            emails_checked = GLOBAL["emails_checked_count"]
-            unknowns = len(GLOBAL["user_unknowns"])
-            speed = metrics["emails_per_second"]
-            hs_ok = GLOBAL["hs_ok"]
-            hs_fail = GLOBAL["hs_fail"]
-            active_workers = metrics["active_workers"]
-            successful_batches = metrics["successful_batches"]
-            failed_batches = metrics["failed_batches"]
-            workers_status = metrics["workers_status"]
-        
-        elapsed_sec = int(time.time() - GLOBAL["start_time"])
-        hours = elapsed_sec // 3600
-        minutes = (elapsed_sec % 3600) // 60
-        seconds = elapsed_sec % 60
-        elapsed = f"{hours}h {minutes}m {seconds}s"
-        
-        workers_html = ""
-        for worker_id, status in workers_status.items():
-            workers_html += f'<div class="worker"><strong>{worker_id}</strong>: {status["status"]} ({status["last_update"]})</div>'
-        
-        if not workers_html:
-            workers_html = "<p>Nenhum worker ativo</p>"
-        
-        html = html.format(
-            emails_checked=emails_checked,
-            unknowns=unknowns,
-            speed=speed,
-            hs_ok=hs_ok,
-            hs_fail=hs_fail,
-            active_workers=active_workers,
-            successful_batches=successful_batches,
-            failed_batches=failed_batches,
-            elapsed=elapsed,
-            workers_html=workers_html
-        )
-        
         self.send_response(200)
         self.send_header("Content-type", "text/html; charset=utf-8")
         self.end_headers()
@@ -887,18 +870,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
     
     def send_json_stats(self):
         with GLOBAL["metrics_lock"]:
-            stats = {
-                "emails_checked": GLOBAL["emails_checked_count"],
-                "unknowns": len(GLOBAL["user_unknowns"]),
-                "speed": GLOBAL["metrics"]["emails_per_second"],
-                "hs_ok": GLOBAL["hs_ok"],
-                "hs_fail": GLOBAL["hs_fail"],
-                "active_workers": GLOBAL["metrics"]["active_workers"],
-                "successful_batches": GLOBAL["metrics"]["successful_batches"],
-                "failed_batches": GLOBAL["metrics"]["failed_batches"],
-                "workers_status": GLOBAL["metrics"]["workers_status"],
-                "elapsed_seconds": int(time.time() - GLOBAL["start_time"])
-            }
+            with GLOBAL["counters_lock"]:
+                stats = {
+                    "emails_checked": GLOBAL["emails_checked_count"],
+                    "unknowns": len(GLOBAL["user_unknowns"]),
+                    "speed": GLOBAL["metrics"]["emails_per_second"],
+                    "hs_ok": GLOBAL["hs_ok"],
+                    "hs_fail": GLOBAL["hs_fail"],
+                    "active_workers": GLOBAL["metrics"]["active_workers"],
+                    "successful_batches": GLOBAL["metrics"]["successful_batches"],
+                    "failed_batches": GLOBAL["metrics"]["failed_batches"],
+                    "workers_status": GLOBAL["metrics"]["workers_status"],
+                    "elapsed_seconds": int(time.time() - GLOBAL["start_time"])
+                }
         
         self.send_response(200)
         self.send_header("Content-type", "application/json")
@@ -974,10 +958,13 @@ def main():
     last_upload = time.time()
     try:
         while any(t.is_alive() for t in threads) and not GLOBAL.get("emergency_stop"):
-            time.sleep(10)  # Reduzido de 30 para 10
+            time.sleep(10)
             with GLOBAL["metrics_lock"]:
                 speed = GLOBAL["metrics"]["emails_per_second"]
-            dizer(f"  📊 Status: {len(GLOBAL['user_unknowns']):,} Unknowns | {GLOBAL['emails_checked_count']:,} Verificados | {speed:.1f} emails/s | HS OK: {GLOBAL['hs_ok']} / FALHOU: {GLOBAL['hs_fail']}")
+            with GLOBAL["counters_lock"]:
+                hs_ok = GLOBAL["hs_ok"]
+                hs_fail = GLOBAL["hs_fail"]
+            dizer(f"  📊 Status: {len(GLOBAL['user_unknowns']):,} Unknowns | {GLOBAL['emails_checked_count']:,} Verificados | {speed:.1f} emails/s | HS OK: {hs_ok} / FALHOU: {hs_fail}")
             if time.time() - last_upload > 600: 
                 upload_checkpoints_hf(); last_upload = time.time()
     except KeyboardInterrupt: 
