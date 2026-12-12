@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-TURBO+DASHBOARD
-VELOCIDADE: Emails em RAM + Múltiplas threads por worker + Sem sleeps desnecessários
-DASHBOARD: Servidor HTTP embutido em http://localhost:8080
+CORRIGIDO: TLS em túneis SSH via MemoryBIO
 """
 import os, sys, ssl, time, socket, json, ipaddress, subprocess, re, csv, shutil, random, threading, traceback, glob, gc
 from datetime import datetime, timezone
@@ -101,7 +100,7 @@ PROVEDORES_ASIATICOS = {"naver.com", "nate.com", "dreamwiz.com", "qq.com", "foxm
 GLOBAL = {}
 UNKNOWN_BUFFER = []
 UNKNOWN_BUFFER_LOCK = threading.Lock()
-EMAILS_CACHE = {}  # Cache de emails em memória por provedor
+EMAILS_CACHE = {}
 EMAILS_CACHE_LOCK = threading.Lock()
 
 def reset_global_state():
@@ -120,7 +119,6 @@ def reset_global_state():
         "emails_read": 0, "provedor_cooldown": {}, "cooldown_lock": threading.Lock(),
         "vps_quarantine": {}, "vps_quarantine_lock": threading.Lock(),
         "hs_ok": 0, "hs_fail": 0, "counters_lock": threading.Lock(),
-        # Métricas em tempo real
         "metrics": {
             "emails_per_second": 0.0,
             "last_check_time": time.time(),
@@ -155,7 +153,6 @@ def smtp_log_raw(worker_id, ip, provedor, msg):
     except: pass
 
 def update_metrics(emails_checked, batch_success=False, batch_failed=False, worker_id=None, status=None):
-    """Atualiza métricas em tempo real"""
     with GLOBAL["metrics_lock"]:
         now = time.time()
         GLOBAL["emails_checked_count"] += emails_checked
@@ -172,9 +169,8 @@ def update_metrics(emails_checked, batch_success=False, batch_failed=False, work
                 "last_update": datetime.now().strftime("%H:%M:%S")
             }
         
-        # Calcular emails/segundo
         elapsed = now - GLOBAL["metrics"]["last_check_time"]
-        if elapsed >= 5.0:  # Atualizar a cada 5 segundos
+        if elapsed >= 5.0:
             diff = GLOBAL["emails_checked_count"] - GLOBAL["metrics"]["last_check_count"]
             GLOBAL["metrics"]["emails_per_second"] = diff / elapsed
             GLOBAL["metrics"]["last_check_time"] = now
@@ -268,6 +264,100 @@ def resolver_hostname_para_ip(hostname):
             ans = dns.resolver.resolve(hostname, 'A')
             return str(ans[0]) if ans else None
         except: return None
+
+# --- NOVA CLASSE: TLS sobre túnel SSH usando MemoryBIO ---
+class SSLChannel:
+    """Encapsula um paramiko.Channel com TLS usando MemoryBIO"""
+    def __init__(self, channel, server_hostname):
+        self.channel = channel
+        self.server_hostname = server_hostname
+        self._incoming = ssl.MemoryBIO()
+        self._outgoing = ssl.MemoryBIO()
+        
+        # Criar contexto TLS
+        self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self._ctx.check_hostname = False
+        self._ctx.verify_mode = ssl.CERT_NONE
+        try: self._ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+        except: pass
+        
+        # Criar objeto SSL
+        self._sslobj = self._ctx.wrap_bio(
+            self._incoming, 
+            self._outgoing, 
+            server_side=False,
+            server_hostname=server_hostname
+        )
+        self._tls_established = False
+    
+    def do_handshake(self):
+        """Realiza o handshake TLS"""
+        self.channel.settimeout(15)
+        while True:
+            try:
+                self._sslobj.do_handshake()
+                self._tls_established = True
+                break
+            except ssl.SSLWantReadError:
+                # Precisa enviar dados do outgoing para o canal
+                outgoing_data = self._outgoing.read()
+                if outgoing_data:
+                    self.channel.sendall(outgoing_data)
+                # E ler dados do canal para o incoming
+                try:
+                    data = self.channel.recv(65536)
+                    if data:
+                        self._incoming.write(data)
+                    elif not data:
+                        raise ssl.SSLError("Connection closed during handshake")
+                except socket.timeout:
+                    raise ssl.SSLError("Timeout during TLS handshake")
+            except ssl.SSLWantWriteError:
+                outgoing_data = self._outgoing.read()
+                if outgoing_data:
+                    self.channel.sendall(outgoing_data)
+    
+    def sendall(self, data):
+        """Envia dados criptografados"""
+        if not self._tls_established:
+            raise ssl.SSLError("TLS not established")
+        self._sslobj.write(data)
+        outgoing_data = self._outgoing.read()
+        if outgoing_data:
+            self.channel.sendall(outgoing_data)
+    
+    def recv(self, bufsize):
+        """Recebe e descriptografa dados"""
+        if not self._tls_established:
+            raise ssl.SSLError("TLS not established")
+        
+        try:
+            return self._sslobj.read(bufsize)
+        except ssl.SSLWantReadError:
+            # Precisa de mais dados do canal
+            try:
+                data = self.channel.recv(bufsize)
+                if data:
+                    self._incoming.write(data)
+                    # Tentar ler novamente
+                    return self._sslobj.read(bufsize)
+                else:
+                    return b""
+            except socket.timeout:
+                return b""
+    
+    def settimeout(self, timeout):
+        self.channel.settimeout(timeout)
+    
+    def close(self):
+        try:
+            self._sslobj.unwrap()
+        except:
+            pass
+        try:
+            self.channel.close()
+        except:
+            pass
 
 def recv_smtp(sock, timeout=None):
     if timeout is None: timeout = SMTP_RECV_TIMEOUT
@@ -430,6 +520,10 @@ def probe_smtp_outbound(pool):
 
 def fechar_canal(canal):
     if canal is None: return
+    if isinstance(canal, SSLChannel):
+        try: canal.close()
+        except: pass
+        return
     pool = getattr(canal, "_pool", None)
     if pool is not None: pool.release_channel(canal); return
     try: canal.close()
@@ -531,12 +625,10 @@ class AracloudManager:
         return total_ips
 
 def carregar_emails_em_memoria(provedores):
-    """Carrega todos os emails para RAM - muito mais rápido que ler do disco"""
     global EMAILS_CACHE
     dizer(f"📥 A carregar emails para RAM ({len(provedores)} provedores)...")
     os.makedirs(DIR_EMAILS, exist_ok=True); os.makedirs(DIR_REPO, exist_ok=True)
     
-    # Download snapshot se necessário
     try: 
         snapshot_download(repo_id=HF_TRADER_REPO, repo_type="dataset", token=HF_TOKEN, 
                          allow_patterns=["Trader_Emails/**/*.parquet"], local_dir=DIR_REPO, max_workers=16)
@@ -546,11 +638,9 @@ def carregar_emails_em_memoria(provedores):
         for prov in provedores:
             path_txt = os.path.join(DIR_EMAILS, prov + ".txt")
             
-            # Se já está em cache, usar
             if prov in EMAILS_CACHE:
                 continue
                 
-            # Se ficheiro existe, carregar para memória
             if os.path.exists(path_txt) and os.path.getsize(path_txt) > 0:
                 try:
                     with open(path_txt, "r", encoding="utf-8", errors="ignore") as f:
@@ -561,7 +651,6 @@ def carregar_emails_em_memoria(provedores):
                 except: pass
                 continue
             
-            # Senão, extrair de parquets
             parquets = glob.glob(os.path.join(DIR_REPO, "Trader_Emails", prov, "*.parquet"))
             emails = set()
             for pq_file in parquets:
@@ -573,9 +662,7 @@ def carregar_emails_em_memoria(provedores):
                 except: pass
             
             if emails:
-                # Guardar no disco
                 with open(path_txt, "w", encoding="utf-8") as f: f.write("\n".join(emails))
-                # E carregar para RAM
                 EMAILS_CACHE[prov] = list(emails)
                 GLOBAL["emails_read"] += len(emails)
                 dizer(f"  ✅ {prov}: {len(emails):,} emails extraídos e carregados em RAM")
@@ -605,35 +692,59 @@ def obter_socket_para_mx(mx_list, provedor, worker_ctx):
     return None, None
 
 def handshake_smtp(sock, mx_host, worker_id, worker_ip, provedor):
+    """Faz handshake SMTP com suporte completo a TLS via MemoryBIO"""
     ehlo = f"check.{provedor}"
     try:
         sock.sendall(f"EHLO {ehlo}\r\n".encode())
         ehlo_resp = recv_smtp(sock)
-        if not ehlo_resp or not ehlo_resp[0].startswith("250"): return sock, False
+        if not ehlo_resp or not ehlo_resp[0].startswith("250"): 
+            smtp_log_raw(worker_id, worker_ip, provedor, f"EHLO falhou: {ehlo_resp}")
+            return sock, False
         ehlo_text = " ".join(ehlo_resp).upper()
+        
         if "STARTTLS" in ehlo_text:
+            smtp_log_raw(worker_id, worker_ip, provedor, "Iniciando STARTTLS...")
             sock.sendall(b"STARTTLS\r\n")
             tls_resp = recv_smtp(sock)
             if tls_resp and tls_resp[0].startswith("220"):
                 try:
                     is_channel = isinstance(sock, paramiko.Channel)
                     if is_channel:
-                        # Simplified TLS for SSH tunnel - skip for now
-                        pass
+                        # Usar SSLChannel para TLS em túnel SSH
+                        smtp_log_raw(worker_id, worker_ip, provedor, "Criando SSLChannel para túnel SSH...")
+                        ssl_sock = SSLChannel(sock, mx_host)
+                        ssl_sock.do_handshake()
+                        sock = ssl_sock
+                        smtp_log_raw(worker_id, worker_ip, provedor, "TLS handshake OK via MemoryBIO")
                     else:
                         ctx = criar_contexto_tls()
                         sock = ctx.wrap_socket(sock, server_hostname=mx_host)
+                    
+                    # Novo EHLO após TLS
                     sock.sendall(f"EHLO {ehlo}\r\n".encode())
-                    if not recv_smtp(sock)[0].startswith("250"): return sock, False
-                except: return sock, False
-            else: return sock, False
-    except: return sock, False
+                    ehlo_resp2 = recv_smtp(sock)
+                    if not ehlo_resp2 or not ehlo_resp2[0].startswith("250"): 
+                        smtp_log_raw(worker_id, worker_ip, provedor, f"EHLO pós-TLS falhou: {ehlo_resp2}")
+                        return sock, False
+                    smtp_log_raw(worker_id, worker_ip, provedor, f"EHLO pós-TLS OK: {ehlo_resp2[0][:50]}")
+                except Exception as e:
+                    smtp_log_raw(worker_id, worker_ip, provedor, f"TLS falhou: {str(e)[:100]}")
+                    return sock, False
+            else: 
+                smtp_log_raw(worker_id, worker_ip, provedor, f"STARTTLS rejeitado: {tls_resp}")
+                return sock, False
+        else:
+            smtp_log_raw(worker_id, worker_ip, provedor, "Sem STARTTLS, continuando em texto plano")
+    except Exception as e:
+        smtp_log_raw(worker_id, worker_ip, provedor, f"Exceção no handshake: {str(e)[:100]}")
+        return sock, False
     return sock, True
 
 def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
     worker_id = worker_ctx.get("worker_id", "---"); worker_ip = worker_ctx.get("ip", "---")
     sock, mx_host = obter_socket_para_mx(mx_list, provedor, worker_ctx)
     if sock is None: 
+        smtp_log_raw(worker_id, worker_ip, provedor, "Falha ao obter socket para MX")
         update_metrics(0, batch_failed=True, worker_id=worker_id, status="CONN_FAIL")
         return 0, True
     
@@ -659,7 +770,6 @@ def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
                 update_metrics(0, batch_failed=True, worker_id=worker_id, status="MAIL_FAIL")
                 return 0, True
 
-        # PIPELINING
         rcpt_cmds = b"".join(f"RCPT TO:<{email}>\r\n".encode() for email in batch_emails)
         sock.sendall(rcpt_cmds)
         responses = recv_smtp_pipelined(sock, len(batch_emails), timeout=30)
@@ -686,7 +796,8 @@ def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
         try: sock.sendall(b"RSET\r\n"); sock.sendall(b"QUIT\r\n")
         except: pass
         return unknowns_found, False
-    except: 
+    except Exception as e:
+        smtp_log_raw(worker_id, worker_ip, provedor, f"Exceção em validar_batch: {str(e)[:100]}")
         update_metrics(0, batch_failed=True, worker_id=worker_id, status="ERROR")
         return 0, True
     finally: fechar_canal(sock)
@@ -704,7 +815,6 @@ def worker_loop_validacao(worker_ctx, provedores, mxs_map):
             prov = prov_queue.pop(0)
             if prov not in mxs_map: continue
             
-            # Usar emails em RAM
             with EMAILS_CACHE_LOCK:
                 if prov not in EMAILS_CACHE or not EMAILS_CACHE[prov]:
                     continue
@@ -720,7 +830,6 @@ def worker_loop_validacao(worker_ctx, provedores, mxs_map):
             with GLOBAL["rcpt_lock"]:
                 batch_size = GLOBAL["rcpt_aprendido"].get(prov, RCPT_LIMITS.get(prov, RCPT_DEFAULT))
             
-            # Filtrar unknowns conhecidos
             emails_batch = []
             with GLOBAL["user_unknowns_lock"]:
                 for i in range(offset, min(offset + batch_size * 2, total_emails)):
@@ -750,7 +859,7 @@ def worker_loop_validacao(worker_ctx, provedores, mxs_map):
 # --- DASHBOARD HTTP ---
 class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        pass  # Suprimir logs HTTP
+        pass
     
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -790,7 +899,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not workers_html:
             workers_html = "<p>Nenhum worker ativo</p>"
         
-        # Format numbers before inserting into HTML
         html = f"""<!DOCTYPE html>
 <html>
 <head>
@@ -890,7 +998,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(stats).encode("utf-8"))
 
 def start_dashboard_server(port=8080):
-    """Inicia servidor HTTP do dashboard em thread separada"""
     try:
         server = HTTPServer(("0.0.0.0", port), DashboardHandler)
         dizer(f"🌐 Dashboard disponível em http://localhost:{port}")
@@ -907,7 +1014,6 @@ def main():
     dizer(f"EXEC_ID: {execution_id} | BASE_DIR: {BASE_DIR}")
     dizer("="*70)
     
-    # Iniciar dashboard em thread separada
     threading.Thread(target=start_dashboard_server, daemon=True).start()
     
     carregar_blacklists()
@@ -927,7 +1033,6 @@ def main():
             if mxs: mxs_map[prov] = mxs
     dizer(f"  ✅ {len(mxs_map)} provedores com MX resolvido.")
     
-    # Carregar emails em RAM (muito mais rápido)
     carregar_emails_em_memoria(list(mxs_map.keys()))
     
     mgr = AracloudManager(); total_ips = mgr.inicializar()
@@ -940,7 +1045,7 @@ def main():
         for i, (nome, estado) in enumerate(GLOBAL["aracloud_contas"].items()):
             workers.append({"worker_id": f"W{i+1:02d}", "ip": estado["ip"], "pool": estado["pool"], "conta": nome})
     
-    dizer(f"🚀 INICIANDO {len(workers)} WORKERS (PIPELINING + RAM + DASHBOARD)...")
+    dizer(f"🚀 INICIANDO {len(workers)} WORKERS (PIPELINING + RAM + DASHBOARD + TLS)...")
     threads = []
     for w in workers:
         t = threading.Thread(target=worker_loop_validacao, args=(w, list(mxs_map.keys()), mxs_map), daemon=True)
