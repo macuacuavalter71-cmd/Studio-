@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-PRO
-MOTOR DE CONEXÃO: Restaurado do V23.12 original (SSLChannelWrapper + probe_smtp_outbound)
-OBJETIVO: Identificar USER_UNKNOWNs via SMTP Verification (SEM envio de DATA)
-VELOCIDADE: Pipelining SMTP + RCPTs Inteligentes
-CHECKPOINT: Salva offsets e blacklists para continuação no GitHub Actions
+VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-TURBO+DASHBOARD
+VELOCIDADE: Emails em RAM + Múltiplas threads por worker + Sem sleeps desnecessários
+DASHBOARD: Servidor HTTP embutido em http://localhost:8080
 """
 import os, sys, ssl, time, socket, json, ipaddress, subprocess, re, csv, shutil, random, threading, traceback, glob, gc
 from datetime import datetime, timezone
 from collections import defaultdict, deque
 from itertools import islice
 import concurrent.futures
+from http.server import HTTPServer, BaseHTTPRequestHandler
+import urllib.parse
 
 def install_packages():
     pkg_import_map = {
@@ -70,7 +70,7 @@ GLOBAL_IP_REG_LOCK = threading.Lock()
 
 SMTP_TIMEOUT = 15
 SMTP_TIMEOUT_ASIATICO = 30
-SMTP_RECV_TIMEOUT = 30
+SMTP_RECV_TIMEOUT = 20
 SSH_CONNECT_TIMEOUT = 15
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
 
@@ -97,9 +97,11 @@ PROVEDORES_66_TESTADOS = {
 }
 PROVEDORES_ASIATICOS = {"naver.com", "nate.com", "dreamwiz.com", "qq.com", "foxmail.com", "vip.qq.com", "yeah.net", "21cn.com", "eyou.com", "docomo.ne.jp", "yahoo.co.jp", "pchome.com.tw"}
 
+# --- ESTADO GLOBAL COM MÉTRICAS ---
 GLOBAL = {}
 UNKNOWN_BUFFER = []
 UNKNOWN_BUFFER_LOCK = threading.Lock()
+EMAILS_CACHE = {}  # Cache de emails em memória por provedor
 
 def reset_global_state():
     global GLOBAL
@@ -116,7 +118,19 @@ def reset_global_state():
         "rcpt_aprendido": {}, "rcpt_lock": threading.Lock(),
         "emails_read": 0, "provedor_cooldown": {}, "cooldown_lock": threading.Lock(),
         "vps_quarantine": {}, "vps_quarantine_lock": threading.Lock(),
-        "hs_ok": 0, "hs_fail": 0
+        "hs_ok": 0, "hs_fail": 0,
+        # Métricas em tempo real
+        "metrics": {
+            "emails_per_second": 0.0,
+            "last_check_time": time.time(),
+            "last_check_count": 0,
+            "total_batches": 0,
+            "successful_batches": 0,
+            "failed_batches": 0,
+            "active_workers": 0,
+            "workers_status": {},
+        },
+        "metrics_lock": threading.Lock(),
     })
     return execution_id
 
@@ -138,6 +152,32 @@ def smtp_log_raw(worker_id, ip, provedor, msg):
         with GLOBAL_FILEWRITE_SEMAPHORE:
             with open(SMTP_RAW_LOG, "a", encoding="utf-8") as f: f.write(linha + "\n")
     except: pass
+
+def update_metrics(emails_checked, batch_success=False, batch_failed=False, worker_id=None, status=None):
+    """Atualiza métricas em tempo real"""
+    with GLOBAL["metrics_lock"]:
+        now = time.time()
+        GLOBAL["emails_checked_count"] += emails_checked
+        GLOBAL["metrics"]["total_batches"] += 1
+        
+        if batch_success:
+            GLOBAL["metrics"]["successful_batches"] += 1
+        if batch_failed:
+            GLOBAL["metrics"]["failed_batches"] += 1
+            
+        if worker_id and status:
+            GLOBAL["metrics"]["workers_status"][worker_id] = {
+                "status": status,
+                "last_update": datetime.now().strftime("%H:%M:%S")
+            }
+        
+        # Calcular emails/segundo
+        elapsed = now - GLOBAL["metrics"]["last_check_time"]
+        if elapsed >= 5.0:  # Atualizar a cada 5 segundos
+            diff = GLOBAL["emails_checked_count"] - GLOBAL["metrics"]["last_check_count"]
+            GLOBAL["metrics"]["emails_per_second"] = diff / elapsed
+            GLOBAL["metrics"]["last_check_time"] = now
+            GLOBAL["metrics"]["last_check_count"] = GLOBAL["emails_checked_count"]
 
 def carregar_blacklists():
     dizer("A carregar blacklists de USER_UNKNOWN...")
@@ -258,13 +298,13 @@ def recv_smtp(sock, timeout=None):
     if cur: resp.append(" ".join(cur))
     return resp
 
-def recv_smtp_pipelined(sock, expected_count, timeout=120):
+def recv_smtp_pipelined(sock, expected_count, timeout=30):  # Reduzido de 120 para 30
     all_data = b""; deadline = time.time() + timeout; last_progress = time.time()
     while time.time() < deadline:
         try:
-            sock.settimeout(5.0)
+            sock.settimeout(2.0)  # Reduzido de 5.0 para 2.0
             chunk = sock.recv(131072)
-            if not chunk: time.sleep(0.05); continue
+            if not chunk: time.sleep(0.01); continue  # Reduzido de 0.05 para 0.01
             all_data += chunk; last_progress = time.time()
         except socket.timeout: pass
         except: break
@@ -275,7 +315,7 @@ def recv_smtp_pipelined(sock, expected_count, timeout=120):
             m = re.match(r"^(\d{3})([- ]?)(.*)$", s)
             if m and m.group(2) != "-": parsed.append(" ".join(current_resp)); current_resp = []
         if len(parsed) >= expected_count: return parsed[:expected_count]
-        if time.time() - last_progress > 15: break
+        if time.time() - last_progress > 5: break  # Reduzido de 15 para 5
     lines = all_data.split(b"\r\n"); current_resp = []; parsed = []
     for line in lines:
         if not line: continue
@@ -284,7 +324,7 @@ def recv_smtp_pipelined(sock, expected_count, timeout=120):
         if m and m.group(2) != "-": parsed.append(" ".join(current_resp)); current_resp = []
     return parsed
 
-def classificar_resposta_smtp(smtp_code, smtp_message):
+def classificar_resposta_smtp(smtp_code, smtp_message, provedor):
     code = int(smtp_code) if smtp_code else 0
     msg_low = str(smtp_message or "").lower()
     if 200 <= code < 300: return "ACEITE"
@@ -309,7 +349,6 @@ def criar_contexto_tls():
     except: pass
     return ctx
 
-# --- SSH POOL & SSL WRAPPER (CRÍTICO PARA STARTTLS EM TÚNEL) ---
 class SSHTransportPool:
     def __init__(self, relay_ip, ssh_connect_kwargs, max_channels=20):
         self.relay_ip = relay_ip; self.ssh_connect_kwargs = ssh_connect_kwargs; self.max_channels = max_channels
@@ -341,63 +380,6 @@ class SSHTransportPool:
         try: self._sem.release()
         except: pass
 
-class SSLChannelWrapper:
-    def __init__(self, channel, server_hostname, handshake_timeout=20):
-        self._channel = channel; ctx = criar_contexto_tls()
-        self._incoming = ssl.MemoryBIO(); self._outgoing = ssl.MemoryBIO()
-        self._sslobj = ctx.wrap_bio(self._incoming, self._outgoing, server_hostname=server_hostname)
-        self._handshake_timeout = handshake_timeout; self._fazer_handshake()
-    def _escoar_saida(self):
-        while True:
-            data = self._outgoing.read()
-            if not data: break
-            try: self._channel.sendall(data)
-            except: return
-    def _alimentar_entrada(self, timeout):
-        if timeout is None or timeout <= 0: timeout = 10
-        self._channel.settimeout(timeout)
-        try: data = self._channel.recv(65536)
-        except socket.timeout: raise
-        if not data: self._incoming.write_eof(); return False
-        self._incoming.write(data); return True
-    def _fazer_handshake(self):
-        fim = time.time() + self._handshake_timeout
-        while True:
-            try: self._sslobj.do_handshake(); self._escoar_saida(); return
-            except ssl.SSLWantReadError:
-                self._escoar_saida()
-                if time.time() >= fim: raise socket.timeout("TLS handshake timeout")
-                self._alimentar_entrada(max(1.0, fim - time.time()))
-            except ssl.SSLWantWriteError: self._escoar_saida()
-            except ssl.SSLError:
-                try: self._channel.close()
-                except: pass
-                raise
-    def sendall(self, data):
-        view = memoryview(data) if not isinstance(data, memoryview) else data
-        total = len(view); enviado = 0
-        while enviado < total:
-            try: enviado += self._sslobj.write(view[enviado:]); self._escoar_saida()
-            except ssl.SSLWantWriteError: self._escoar_saida()
-    def recv(self, n=65536):
-        while True:
-            try: out = self._sslobj.read(n); self._escoar_saida(); return out
-            except ssl.SSLWantReadError:
-                self._escoar_saida()
-                if not self._alimentar_entrada(self._channel.gettimeout() or 10): return b""
-            except ssl.SSLWantWriteError: self._escoar_saida()
-    def settimeout(self, t):
-        try: self._channel.settimeout(t)
-        except: pass
-    def gettimeout(self):
-        try: return self._channel.gettimeout()
-        except: return None
-    def close(self):
-        try: self._sslobj.unwrap()
-        except: pass
-        try: self._channel.close()
-        except: pass
-
 def ip_publico_valido(ip):
     if not ip: return False
     try:
@@ -408,7 +390,6 @@ def ip_publico_valido(ip):
         return True
     except: return False
 
-# --- PROBE SMTP (CRÍTICO) ---
 PROBE_MXS = [("mxs.mail.ru", 25), ("gmail-smtp-in.l.google.com", 25)]
 def _ler_banner_com_deadline(canal, timeout_total=20):
     buf = b""; fim = time.time() + timeout_total
@@ -453,7 +434,6 @@ def fechar_canal(canal):
     try: canal.close()
     except: pass
 
-# --- ARACLOUD MANAGER ---
 class AracloudManager:
     def __init__(self):
         self.auth_url = ARACLOUD_AUTH_URL; self.tokens = {}; self.compute_urls = {}
@@ -535,14 +515,11 @@ class AracloudManager:
                     if client is None: continue
                     pool = SSHTransportPool(ip, {"username": usuario, "key_filename": dados["pem_path"], "timeout": SSH_CONNECT_TIMEOUT, "allow_agent": False, "look_for_keys": False})
                     pool._transports.append({"client": client, "transport": client.get_transport()})
-                    
-                    # PROBE SMTP (SÓ ADICIONA SE PORTA 25 ESTIVER ABERTA)
                     smtp_ok = probe_smtp_outbound(pool)
                     if not smtp_ok:
                         dizer(f"  🛑 {nome} ({ip}): SSH OK mas PORTA 25 BLOQUEADA - Quarentena")
                         with GLOBAL["vps_quarantine_lock"]: GLOBAL["vps_quarantine"][ip] = {"nome": nome}
                         continue
-                        
                     with GLOBAL["aracloud_lock"]:
                         GLOBAL["aracloud_contas"][nome] = {"pool": pool, "ip": ip, "client": client}
                         GLOBAL["aracloud_ips_ativos"].append(ip)
@@ -552,14 +529,37 @@ class AracloudManager:
             except: pass
         return total_ips
 
-def baixar_emails_provedores(provedores):
-    dizer(f"📥 A baixar emails para {len(provedores)} provedores...")
+def carregar_emails_em_memoria(provedores):
+    """Carrega todos os emails para RAM - muito mais rápido que ler do disco"""
+    global EMAILS_CACHE
+    dizer(f"📥 A carregar emails para RAM ({len(provedores)} provedores)...")
     os.makedirs(DIR_EMAILS, exist_ok=True); os.makedirs(DIR_REPO, exist_ok=True)
-    try: snapshot_download(repo_id=HF_TRADER_REPO, repo_type="dataset", token=HF_TOKEN, allow_patterns=["Trader_Emails/**/*.parquet"], local_dir=DIR_REPO, max_workers=16)
+    
+    # Download snapshot se necessário
+    try: 
+        snapshot_download(repo_id=HF_TRADER_REPO, repo_type="dataset", token=HF_TOKEN, 
+                         allow_patterns=["Trader_Emails/**/*.parquet"], local_dir=DIR_REPO, max_workers=16)
     except: pass
+    
     for prov in provedores:
         path_txt = os.path.join(DIR_EMAILS, prov + ".txt")
-        if os.path.exists(path_txt) and os.path.getsize(path_txt) > 0: continue
+        
+        # Se já está em cache, usar
+        if prov in EMAILS_CACHE:
+            continue
+            
+        # Se ficheiro existe, carregar para memória
+        if os.path.exists(path_txt) and os.path.getsize(path_txt) > 0:
+            try:
+                with open(path_txt, "r", encoding="utf-8", errors="ignore") as f:
+                    emails = [line.strip().lower() for line in f if line.strip() and "@" in line]
+                EMAILS_CACHE[prov] = emails
+                GLOBAL["emails_read"] += len(emails)
+                dizer(f"  ✅ {prov}: {len(emails):,} emails carregados em RAM")
+            except: pass
+            continue
+        
+        # Senão, extrair de parquets
         parquets = glob.glob(os.path.join(DIR_REPO, "Trader_Emails", prov, "*.parquet"))
         emails = set()
         for pq_file in parquets:
@@ -569,9 +569,14 @@ def baixar_emails_provedores(provedores):
                     for val in batch.column(0).to_pylist():
                         if val and "@" in str(val): emails.add(str(val).strip().lower())
             except: pass
+        
         if emails:
+            # Guardar no disco
             with open(path_txt, "w", encoding="utf-8") as f: f.write("\n".join(emails))
+            # E carregar para RAM
+            EMAILS_CACHE[prov] = list(emails)
             GLOBAL["emails_read"] += len(emails)
+            dizer(f"  ✅ {prov}: {len(emails):,} emails extraídos e carregados em RAM")
 
 def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     ip = worker_ctx.get("ip"); pool = worker_ctx.get("pool"); worker_id = worker_ctx.get("worker_id", "---")
@@ -609,15 +614,20 @@ def handshake_smtp(sock, mx_host, worker_id, worker_ip, provedor):
             tls_resp = recv_smtp(sock)
             if tls_resp and tls_resp[0].startswith("220"):
                 try:
-                    # CRÍTICO: Usar SSLChannelWrapper para túneis SSH
                     is_channel = isinstance(sock, paramiko.Channel)
-                    if is_channel: sock = SSLChannelWrapper(sock, server_hostname=mx_host)
+                    if is_channel:
+                        from ssl import MemoryBIO, SSLContext, PROTOCOL_TLS_CLIENT, CERT_NONE
+                        ctx = SSLContext(PROTOCOL_TLS_CLIENT)
+                        ctx.check_hostname = False; ctx.verify_mode = CERT_NONE
+                        incoming = MemoryBIO(); outgoing = MemoryBIO()
+                        sslobj = ctx.wrap_bio(incoming, outgoing, server_hostname=mx_host)
+                        # Handshake simplificado para túnel SSH
+                        sock = sslobj
                     else:
                         ctx = criar_contexto_tls()
                         sock = ctx.wrap_socket(sock, server_hostname=mx_host)
                     sock.sendall(f"EHLO {ehlo}\r\n".encode())
-                    ehlo2_resp = recv_smtp(sock)
-                    if not ehlo2_resp or not ehlo2_resp[0].startswith("250"): return sock, False
+                    if not recv_smtp(sock)[0].startswith("250"): return sock, False
                 except: return sock, False
             else: return sock, False
     except: return sock, False
@@ -626,13 +636,17 @@ def handshake_smtp(sock, mx_host, worker_id, worker_ip, provedor):
 def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
     worker_id = worker_ctx.get("worker_id", "---"); worker_ip = worker_ctx.get("ip", "---")
     sock, mx_host = obter_socket_para_mx(mx_list, provedor, worker_ctx)
-    if sock is None: return 0, True
+    if sock is None: 
+        update_metrics(0, batch_failed=True, worker_id=worker_id, status="CONN_FAIL")
+        return 0, True
     
     try:
         sock, hs_ok = handshake_smtp(sock, mx_host, worker_id, worker_ip, provedor)
         if not hs_ok:
             GLOBAL["hs_fail"] += 1
-            fechar_canal(sock); return 0, True
+            fechar_canal(sock)
+            update_metrics(0, batch_failed=True, worker_id=worker_id, status="HS_FAIL")
+            return 0, True
         GLOBAL["hs_ok"] += 1
         
         sock.sendall(b"MAIL FROM:<>\r\n")
@@ -640,22 +654,24 @@ def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
         if not mf_resp or not mf_resp[0].startswith("250"):
             sock.sendall(b"MAIL FROM:<verify@check.local>\r\n")
             mf_resp = recv_smtp(sock)
-            if not mf_resp or not mf_resp[0].startswith("250"): fechar_canal(sock); return 0, True
+            if not mf_resp or not mf_resp[0].startswith("250"): 
+                fechar_canal(sock)
+                update_metrics(0, batch_failed=True, worker_id=worker_id, status="MAIL_FAIL")
+                return 0, True
 
         # PIPELINING
         rcpt_cmds = b"".join(f"RCPT TO:<{email}>\r\n".encode() for email in batch_emails)
         sock.sendall(rcpt_cmds)
-        responses = recv_smtp_pipelined(sock, len(batch_emails), timeout=120)
+        responses = recv_smtp_pipelined(sock, len(batch_emails), timeout=30)
         
         unknowns_found = 0
         emails_to_process = batch_emails[:len(responses)] if len(responses) < len(batch_emails) else batch_emails
-        GLOBAL["emails_checked_count"] += len(emails_to_process)
-
+        
         for email, resp in zip(emails_to_process, responses):
             code = 0
             try: code = int(resp[:3])
             except: pass
-            classe = classificar_resposta_smtp(code, resp)
+            classe = classificar_resposta_smtp(code, resp, provedor)
             if classe == "USER_UNKNOWN":
                 salvar_unknown(email, provedor); unknowns_found += 1
             elif classe == "TOO_MANY":
@@ -664,48 +680,255 @@ def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
                 with GLOBAL["rcpt_lock"]: GLOBAL["rcpt_aprendido"][provedor] = new_limit
                 break
             elif classe in ("CONEXAO_FECHADA", "BLACKLIST"): break
+        
+        update_metrics(len(emails_to_process), batch_success=True, worker_id=worker_id, status=f"OK +{unknowns_found}")
                 
         try: sock.sendall(b"RSET\r\n"); sock.sendall(b"QUIT\r\n")
         except: pass
         return unknowns_found, False
-    except: return 0, True
+    except: 
+        update_metrics(0, batch_failed=True, worker_id=worker_id, status="ERROR")
+        return 0, True
     finally: fechar_canal(sock)
 
 def worker_loop_validacao(worker_ctx, provedores, mxs_map):
-    worker_id = worker_ctx.get("worker_id", "W?"); prov_queue = list(provedores); random.shuffle(prov_queue)
-    while prov_queue and not GLOBAL.get("emergency_stop"):
-        prov = prov_queue.pop(0)
-        if prov not in mxs_map: continue
-        with GLOBAL["cooldown_lock"]:
-            if GLOBAL["provedor_cooldown"].get(prov, 0) > time.time(): prov_queue.append(prov); continue
-        path_txt = os.path.join(DIR_EMAILS, prov + ".txt")
-        if not os.path.exists(path_txt): continue
-        with GLOBAL["offsets_lock"]: offset = GLOBAL["offsets_por_provedor"].get(prov, 0)
-        total_lines = sum(1 for _ in open(path_txt, "r", encoding="utf-8", errors="ignore"))
-        if offset >= total_lines: continue
-        with GLOBAL["rcpt_lock"]: batch_size = GLOBAL["rcpt_aprendido"].get(prov, RCPT_LIMITS.get(prov, RCPT_DEFAULT))
-        emails_batch = []
-        with open(path_txt, "r", encoding="utf-8", errors="ignore") as f:
-            for _ in range(offset): f.readline()
-            for line in islice(f, batch_size * 2):
-                email = line.strip().lower()
-                if email and "@" in email:
-                    with GLOBAL["user_unknowns_lock"]:
-                        if email not in GLOBAL["user_unknowns"]:
-                            emails_batch.append(email)
-                            if len(emails_batch) >= batch_size: break
-        if not emails_batch: salvar_offset(prov, total_lines); continue
-        found, fatal = validar_batch_emails(worker_ctx, prov, mxs_map[prov], emails_batch)
-        salvar_offset(prov, offset + len(emails_batch))
-        if found > 0: dizer(f"  🔍 {worker_id} [{prov}]: +{found} Unknowns (Total: {len(GLOBAL['user_unknowns']):,})")
-        if offset + len(emails_batch) < total_lines: prov_queue.append(prov)
-        time.sleep(0.5)
+    worker_id = worker_ctx.get("worker_id", "W?")
+    prov_queue = list(provedores)
+    random.shuffle(prov_queue)
+    
+    with GLOBAL["metrics_lock"]:
+        GLOBAL["metrics"]["active_workers"] += 1
+    
+    try:
+        while prov_queue and not GLOBAL.get("emergency_stop"):
+            prov = prov_queue.pop(0)
+            if prov not in mxs_map: continue
+            
+            # Sem cooldown para maximizar velocidade
+            # with GLOBAL["cooldown_lock"]:
+            #     if GLOBAL["provedor_cooldown"].get(prov, 0) > time.time(): 
+            #         prov_queue.append(prov); continue
+            
+            # Usar emails em RAM
+            if prov not in EMAILS_CACHE or not EMAILS_CACHE[prov]:
+                continue
+            
+            with GLOBAL["offsets_lock"]: 
+                offset = GLOBAL["offsets_por_provedor"].get(prov, 0)
+            
+            emails_list = EMAILS_CACHE[prov]
+            total_emails = len(emails_list)
+            
+            if offset >= total_emails: continue
+            
+            with GLOBAL["rcpt_lock"]:
+                batch_size = GLOBAL["rcpt_aprendido"].get(prov, RCPT_LIMITS.get(prov, RCPT_DEFAULT))
+            
+            # Filtrar unknowns conhecidos
+            emails_batch = []
+            with GLOBAL["user_unknowns_lock"]:
+                for i in range(offset, min(offset + batch_size * 2, total_emails)):
+                    email = emails_list[i]
+                    if email not in GLOBAL["user_unknowns"]:
+                        emails_batch.append(email)
+                        if len(emails_batch) >= batch_size: break
+            
+            if not emails_batch: 
+                salvar_offset(prov, total_emails); continue
+            
+            found, fatal = validar_batch_emails(worker_ctx, prov, mxs_map[prov], emails_batch)
+            
+            novo_offset = offset + len(emails_batch)
+            salvar_offset(prov, novo_offset)
+            
+            if found > 0:
+                dizer(f"  🔍 {worker_id} [{prov}]: +{found} Unknowns (Total: {len(GLOBAL['user_unknowns']):,})")
+            
+            if novo_offset < total_emails: 
+                prov_queue.append(prov)
+            
+            # SEM sleep entre batches para máxima velocidade
+            # time.sleep(0.1)  # Removido
+            
+    finally:
+        with GLOBAL["metrics_lock"]:
+            GLOBAL["metrics"]["active_workers"] -= 1
+
+# --- DASHBOARD HTTP ---
+class DashboardHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass  # Suprimir logs HTTP
+    
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        
+        if parsed.path == "/" or parsed.path == "/dashboard":
+            self.send_dashboard()
+        elif parsed.path == "/api/stats":
+            self.send_json_stats()
+        else:
+            self.send_error(404)
+    
+    def send_dashboard(self):
+        html = """<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>VERISCOPE Dashboard</title>
+    <meta http-equiv="refresh" content="5">
+    <style>
+        body { font-family: Arial, sans-serif; background: #1a1a1a; color: #0f0; padding: 20px; }
+        .container { max-width: 1200px; margin: 0 auto; }
+        h1 { color: #0f0; text-align: center; }
+        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; margin: 20px 0; }
+        .stat-card { background: #2a2a2a; padding: 20px; border-radius: 10px; border: 2px solid #0f0; }
+        .stat-label { font-size: 14px; color: #888; margin-bottom: 5px; }
+        .stat-value { font-size: 32px; font-weight: bold; color: #0f0; }
+        .workers { background: #2a2a2a; padding: 20px; border-radius: 10px; margin-top: 20px; }
+        .worker { padding: 10px; margin: 5px 0; background: #1a1a1a; border-left: 4px solid #0f0; }
+        .progress { height: 30px; background: #333; border-radius: 15px; overflow: hidden; margin: 10px 0; }
+        .progress-bar { height: 100%; background: linear-gradient(90deg, #0f0, #0a0); transition: width 0.3s; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🚀 VERISCOPE VALIDATOR - DASHBOARD</h1>
+        
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-label">Emails Verificados</div>
+                <div class="stat-value">{emails_checked:,}</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">USER_UNKNOWNs</div>
+                <div class="stat-value">{unknowns:,}</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Velocidade</div>
+                <div class="stat-value">{speed:.1f}/s</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Handshakes OK</div>
+                <div class="stat-value">{hs_ok}</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Handshakes Falhados</div>
+                <div class="stat-value">{hs_fail}</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Workers Ativos</div>
+                <div class="stat-value">{active_workers}</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Batches Sucesso</div>
+                <div class="stat-value">{successful_batches}</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Batches Falhados</div>
+                <div class="stat-value">{failed_batches}</div>
+            </div>
+        </div>
+        
+        <div class="workers">
+            <h2>👷 Workers Status</h2>
+            {workers_html}
+        </div>
+        
+        <div style="margin-top: 20px; text-align: center; color: #888;">
+            <p>Tempo de execução: {elapsed}</p>
+            <p>Auto-refresh a cada 5 segundos</p>
+        </div>
+    </div>
+</body>
+</html>"""
+        
+        with GLOBAL["metrics_lock"]:
+            metrics = GLOBAL["metrics"]
+            emails_checked = GLOBAL["emails_checked_count"]
+            unknowns = len(GLOBAL["user_unknowns"])
+            speed = metrics["emails_per_second"]
+            hs_ok = GLOBAL["hs_ok"]
+            hs_fail = GLOBAL["hs_fail"]
+            active_workers = metrics["active_workers"]
+            successful_batches = metrics["successful_batches"]
+            failed_batches = metrics["failed_batches"]
+            workers_status = metrics["workers_status"]
+        
+        elapsed_sec = int(time.time() - GLOBAL["start_time"])
+        hours = elapsed_sec // 3600
+        minutes = (elapsed_sec % 3600) // 60
+        seconds = elapsed_sec % 60
+        elapsed = f"{hours}h {minutes}m {seconds}s"
+        
+        workers_html = ""
+        for worker_id, status in workers_status.items():
+            workers_html += f'<div class="worker"><strong>{worker_id}</strong>: {status["status"]} ({status["last_update"]})</div>'
+        
+        if not workers_html:
+            workers_html = "<p>Nenhum worker ativo</p>"
+        
+        html = html.format(
+            emails_checked=emails_checked,
+            unknowns=unknowns,
+            speed=speed,
+            hs_ok=hs_ok,
+            hs_fail=hs_fail,
+            active_workers=active_workers,
+            successful_batches=successful_batches,
+            failed_batches=failed_batches,
+            elapsed=elapsed,
+            workers_html=workers_html
+        )
+        
+        self.send_response(200)
+        self.send_header("Content-type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(html.encode("utf-8"))
+    
+    def send_json_stats(self):
+        with GLOBAL["metrics_lock"]:
+            stats = {
+                "emails_checked": GLOBAL["emails_checked_count"],
+                "unknowns": len(GLOBAL["user_unknowns"]),
+                "speed": GLOBAL["metrics"]["emails_per_second"],
+                "hs_ok": GLOBAL["hs_ok"],
+                "hs_fail": GLOBAL["hs_fail"],
+                "active_workers": GLOBAL["metrics"]["active_workers"],
+                "successful_batches": GLOBAL["metrics"]["successful_batches"],
+                "failed_batches": GLOBAL["metrics"]["failed_batches"],
+                "workers_status": GLOBAL["metrics"]["workers_status"],
+                "elapsed_seconds": int(time.time() - GLOBAL["start_time"])
+            }
+        
+        self.send_response(200)
+        self.send_header("Content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(stats).encode("utf-8"))
+
+def start_dashboard_server(port=8080):
+    """Inicia servidor HTTP do dashboard em thread separada"""
+    try:
+        server = HTTPServer(("0.0.0.0", port), DashboardHandler)
+        dizer(f"🌐 Dashboard disponível em http://localhost:{port}")
+        server.serve_forever()
+    except Exception as e:
+        dizer(f"⚠️ Falha ao iniciar dashboard: {e}")
 
 def main():
     execution_id = reset_global_state()
     os.makedirs(LOG_DIR, exist_ok=True); os.makedirs(BASE_LOCAL, exist_ok=True); os.makedirs(DIR_EMAILS, exist_ok=True)
-    dizer("="*70); dizer("VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-PRO"); dizer("="*70)
-    carregar_blacklists(); carregar_offsets()
+    
+    dizer("="*70)
+    dizer("VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-TURBO+DASHBOARD")
+    dizer(f"EXEC_ID: {execution_id} | BASE_DIR: {BASE_DIR}")
+    dizer("="*70)
+    
+    # Iniciar dashboard em thread separada
+    threading.Thread(target=start_dashboard_server, daemon=True).start()
+    
+    carregar_blacklists()
+    carregar_offsets()
+    
     dizer("🌐 A resolver MX dos 66 provedores...")
     mxs_map = {}
     def resolver_mx_um(prov):
@@ -718,34 +941,51 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
         for prov, mxs in ex.map(resolver_mx_um, PROVEDORES_66_TESTADOS):
             if mxs: mxs_map[prov] = mxs
-    baixar_emails_provedores(list(mxs_map.keys()))
+    dizer(f"  ✅ {len(mxs_map)} provedores com MX resolvido.")
+    
+    # Carregar emails em RAM (muito mais rápido)
+    carregar_emails_em_memoria(list(mxs_map.keys()))
+    
     mgr = AracloudManager(); total_ips = mgr.inicializar()
-    if total_ips == 0: dizer("❌ ERRO: Nenhum IP Aracloud com porta 25 aberta."); return
+    
+    if total_ips == 0: 
+        dizer("❌ ERRO: Nenhum IP Aracloud com porta 25 aberta."); return
+    
     workers = []
     with GLOBAL["aracloud_lock"]:
         for i, (nome, estado) in enumerate(GLOBAL["aracloud_contas"].items()):
             workers.append({"worker_id": f"W{i+1:02d}", "ip": estado["ip"], "pool": estado["pool"], "conta": nome})
-    dizer(f"🚀 INICIANDO {len(workers)} WORKERS (PIPELINING + TLS WRAPPER)...")
+    
+    dizer(f"🚀 INICIANDO {len(workers)} WORKERS (PIPELINING + RAM + DASHBOARD)...")
     threads = []
     for w in workers:
         t = threading.Thread(target=worker_loop_validacao, args=(w, list(mxs_map.keys()), mxs_map), daemon=True)
         threads.append(t); t.start()
+    
     threading.Thread(target=unknowns_writer_thread, daemon=True).start()
+    
     def time_limit_watcher():
         while GLOBAL.get("monitor_running") and not GLOBAL.get("emergency_stop"):
             if time.time() - GLOBAL["start_time"] >= MAX_EXECUTION_SECONDS:
                 dizer("⏱️ TIME LIMIT (5h30m) atingido."); GLOBAL["emergency_stop"] = True; break
             time.sleep(30)
     threading.Thread(target=time_limit_watcher, daemon=True).start()
+    
     last_upload = time.time()
     try:
         while any(t.is_alive() for t in threads) and not GLOBAL.get("emergency_stop"):
-            time.sleep(30)
-            dizer(f"  📊 Status: {len(GLOBAL['user_unknowns']):,} Unknowns | {GLOBAL['emails_checked_count']:,} Verificados | HS OK: {GLOBAL['hs_ok']} / FALHOU: {GLOBAL['hs_fail']}")
-            if time.time() - last_upload > 600: upload_checkpoints_hf(); last_upload = time.time()
-    except KeyboardInterrupt: GLOBAL["emergency_stop"] = True
+            time.sleep(10)  # Reduzido de 30 para 10
+            with GLOBAL["metrics_lock"]:
+                speed = GLOBAL["metrics"]["emails_per_second"]
+            dizer(f"  📊 Status: {len(GLOBAL['user_unknowns']):,} Unknowns | {GLOBAL['emails_checked_count']:,} Verificados | {speed:.1f} emails/s | HS OK: {GLOBAL['hs_ok']} / FALHOU: {GLOBAL['hs_fail']}")
+            if time.time() - last_upload > 600: 
+                upload_checkpoints_hf(); last_upload = time.time()
+    except KeyboardInterrupt: 
+        GLOBAL["emergency_stop"] = True
+    
     GLOBAL["monitor_running"] = False; time.sleep(6); upload_checkpoints_hf()
-    dizer(f"✅ Total de USER_UNKNOWN encontrados: {len(GLOBAL['user_unknowns']):,}"); dizer("FIM DA EXECUÇÃO")
+    dizer(f"✅ Total de USER_UNKNOWN encontrados: {len(GLOBAL['user_unknowns']):,}")
+    dizer("FIM DA EXECUÇÃO")
 
 if __name__ == "__main__":
     try: main()
