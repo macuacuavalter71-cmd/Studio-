@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-TURBO+DASHBOARD
-CORRIGIDO: TLS em túneis SSH via MemoryBIO
+VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V24.12-ANTI-DEADLOCK
+CORRIGIDO: Watchdog + Timeouts Rígidos + Recuperação de Workers
 """
-import os, sys, ssl, time, socket, json, ipaddress, subprocess, re, csv, shutil, random, threading, traceback, glob, gc
+import os, sys, ssl, time, socket, json, ipaddress, subprocess, re, csv, shutil, random, threading, traceback, glob, gc, signal
 from datetime import datetime, timezone
 from collections import defaultdict, deque
 from itertools import islice
@@ -67,10 +67,11 @@ GLOBAL_FILEWRITE_SEMAPHORE = threading.Semaphore(32)
 UNKNOWN_FILE_LOCK = threading.Lock()
 GLOBAL_IP_REG_LOCK = threading.Lock()
 
-SMTP_TIMEOUT = 15
-SMTP_TIMEOUT_ASIATICO = 30
-SMTP_RECV_TIMEOUT = 20
-SSH_CONNECT_TIMEOUT = 15
+SMTP_TIMEOUT = 10  # Reduzido de 15 para 10
+SMTP_TIMEOUT_ASIATICO = 20  # Reduzido de 30 para 20
+SMTP_RECV_TIMEOUT = 15  # Reduzido de 20 para 15
+SSH_CONNECT_TIMEOUT = 10
+BATCH_MAX_TIME = 120  # Máximo 2 minutos por batch
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
 
 RCPT_LIMITS = {
@@ -128,6 +129,7 @@ def reset_global_state():
             "failed_batches": 0,
             "active_workers": 0,
             "workers_status": {},
+            "workers_last_activity": {},  # NOVO: para watchdog
         },
         "metrics_lock": threading.Lock(),
     })
@@ -168,6 +170,8 @@ def update_metrics(emails_checked, batch_success=False, batch_failed=False, work
                 "status": status,
                 "last_update": datetime.now().strftime("%H:%M:%S")
             }
+            # Atualizar última atividade
+            GLOBAL["metrics"]["workers_last_activity"][worker_id] = now
         
         elapsed = now - GLOBAL["metrics"]["last_check_time"]
         if elapsed >= 5.0:
@@ -265,23 +269,20 @@ def resolver_hostname_para_ip(hostname):
             return str(ans[0]) if ans else None
         except: return None
 
-# --- NOVA CLASSE: TLS sobre túnel SSH usando MemoryBIO ---
 class SSLChannel:
-    """Encapsula um paramiko.Channel com TLS usando MemoryBIO"""
+    """Encapsula um paramiko.Channel com TLS usando MemoryBIO - COM TIMEOUT"""
     def __init__(self, channel, server_hostname):
         self.channel = channel
         self.server_hostname = server_hostname
         self._incoming = ssl.MemoryBIO()
         self._outgoing = ssl.MemoryBIO()
         
-        # Criar contexto TLS
         self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self._ctx.check_hostname = False
         self._ctx.verify_mode = ssl.CERT_NONE
         try: self._ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
         except: pass
         
-        # Criar objeto SSL
         self._sslobj = self._ctx.wrap_bio(
             self._incoming, 
             self._outgoing, 
@@ -290,35 +291,40 @@ class SSLChannel:
         )
         self._tls_established = False
     
-    def do_handshake(self):
-        """Realiza o handshake TLS"""
-        self.channel.settimeout(15)
-        while True:
+    def do_handshake(self, timeout=10):
+        """Handshake TLS com timeout estrito"""
+        self.channel.settimeout(1.0)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
             try:
                 self._sslobj.do_handshake()
                 self._tls_established = True
-                break
+                return True
             except ssl.SSLWantReadError:
-                # Precisa enviar dados do outgoing para o canal
                 outgoing_data = self._outgoing.read()
                 if outgoing_data:
-                    self.channel.sendall(outgoing_data)
-                # E ler dados do canal para o incoming
+                    try: self.channel.sendall(outgoing_data)
+                    except: return False
                 try:
                     data = self.channel.recv(65536)
                     if data:
                         self._incoming.write(data)
                     elif not data:
-                        raise ssl.SSLError("Connection closed during handshake")
+                        return False
                 except socket.timeout:
-                    raise ssl.SSLError("Timeout during TLS handshake")
+                    continue
+                except:
+                    return False
             except ssl.SSLWantWriteError:
                 outgoing_data = self._outgoing.read()
                 if outgoing_data:
-                    self.channel.sendall(outgoing_data)
+                    try: self.channel.sendall(outgoing_data)
+                    except: return False
+            except:
+                return False
+        return False
     
     def sendall(self, data):
-        """Envia dados criptografados"""
         if not self._tls_established:
             raise ssl.SSLError("TLS not established")
         self._sslobj.write(data)
@@ -327,19 +333,16 @@ class SSLChannel:
             self.channel.sendall(outgoing_data)
     
     def recv(self, bufsize):
-        """Recebe e descriptografa dados"""
         if not self._tls_established:
             raise ssl.SSLError("TLS not established")
         
         try:
             return self._sslobj.read(bufsize)
         except ssl.SSLWantReadError:
-            # Precisa de mais dados do canal
             try:
                 data = self.channel.recv(bufsize)
                 if data:
                     self._incoming.write(data)
-                    # Tentar ler novamente
                     return self._sslobj.read(bufsize)
                 else:
                     return b""
@@ -350,14 +353,10 @@ class SSLChannel:
         self.channel.settimeout(timeout)
     
     def close(self):
-        try:
-            self._sslobj.unwrap()
-        except:
-            pass
-        try:
-            self.channel.close()
-        except:
-            pass
+        try: self._sslobj.unwrap()
+        except: pass
+        try: self.channel.close()
+        except: pass
 
 def recv_smtp(sock, timeout=None):
     if timeout is None: timeout = SMTP_RECV_TIMEOUT
@@ -389,11 +388,11 @@ def recv_smtp(sock, timeout=None):
     if cur: resp.append(" ".join(cur))
     return resp
 
-def recv_smtp_pipelined(sock, expected_count, timeout=30):
+def recv_smtp_pipelined(sock, expected_count, timeout=20):  # Reduzido de 30 para 20
     all_data = b""; deadline = time.time() + timeout; last_progress = time.time()
     while time.time() < deadline:
         try:
-            sock.settimeout(2.0)
+            sock.settimeout(1.5)  # Reduzido de 2.0 para 1.5
             chunk = sock.recv(131072)
             if not chunk: time.sleep(0.01); continue
             all_data += chunk; last_progress = time.time()
@@ -406,7 +405,7 @@ def recv_smtp_pipelined(sock, expected_count, timeout=30):
             m = re.match(r"^(\d{3})([- ]?)(.*)$", s)
             if m and m.group(2) != "-": parsed.append(" ".join(current_resp)); current_resp = []
         if len(parsed) >= expected_count: return parsed[:expected_count]
-        if time.time() - last_progress > 5: break
+        if time.time() - last_progress > 3: break  # Reduzido de 5 para 3
     lines = all_data.split(b"\r\n"); current_resp = []; parsed = []
     for line in lines:
         if not line: continue
@@ -441,9 +440,11 @@ def criar_contexto_tls():
     return ctx
 
 class SSHTransportPool:
-    def __init__(self, relay_ip, ssh_connect_kwargs, max_channels=20):
+    def __init__(self, relay_ip, ssh_connect_kwargs, max_channels=30):  # Aumentado de 20 para 30
         self.relay_ip = relay_ip; self.ssh_connect_kwargs = ssh_connect_kwargs; self.max_channels = max_channels
         self._transports = []; self._lock = threading.Lock(); self._sem = threading.BoundedSemaphore(max_channels)
+        self._active_channels = 0
+        self._active_lock = threading.Lock()
     def _create_transport(self):
         try:
             client = paramiko.SSHClient(); client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -451,25 +452,33 @@ class SSHTransportPool:
             transport = client.get_transport(); transport.set_keepalive(15)
             return {"client": client, "transport": transport}
         except: return None
-    def acquire_channel(self, dest_ip, dest_port, timeout=15):
+    def acquire_channel(self, dest_ip, dest_port, timeout=10):  # Reduzido de 15 para 10
         if not self._sem.acquire(timeout=timeout): return None
         slot = None
         with self._lock:
             for t in self._transports:
                 if t["transport"] and t["transport"].is_active(): slot = t; break
-            if not slot and len(self._transports) < 4:
+            if not slot and len(self._transports) < 6:  # Aumentado de 4 para 6
                 new_t = self._create_transport()
                 if new_t: self._transports.append(new_t); slot = new_t
         if not slot: self._sem.release(); return None
         try:
             chan = slot["transport"].open_channel("direct-tcpip", (dest_ip, dest_port), ("127.0.0.1", 0), timeout=timeout)
-            chan.settimeout(timeout); chan._pool = self; chan._slot = slot; return chan
+            chan.settimeout(timeout); chan._pool = self; chan._slot = slot
+            with self._active_lock:
+                self._active_channels += 1
+            return chan
         except: self._sem.release(); return None
     def release_channel(self, chan):
         try: chan.close()
         except: pass
         try: self._sem.release()
         except: pass
+        with self._active_lock:
+            self._active_channels = max(0, self._active_channels - 1)
+    def get_active_count(self):
+        with self._active_lock:
+            return self._active_channels
 
 def ip_publico_valido(ip):
     if not ip: return False
@@ -482,7 +491,7 @@ def ip_publico_valido(ip):
     except: return False
 
 PROBE_MXS = [("mxs.mail.ru", 25), ("gmail-smtp-in.l.google.com", 25)]
-def _ler_banner_com_deadline(canal, timeout_total=20):
+def _ler_banner_com_deadline(canal, timeout_total=15):  # Reduzido de 20 para 15
     buf = b""; fim = time.time() + timeout_total
     while time.time() < fim:
         try:
@@ -507,9 +516,9 @@ def probe_smtp_outbound(pool):
         if not mx_ip: continue
         canal = None
         try:
-            canal = pool.acquire_channel(mx_ip, porta, timeout=10)
+            canal = pool.acquire_channel(mx_ip, porta, timeout=8)
             if canal is None: continue
-            banner = _ler_banner_com_deadline(canal, timeout_total=12)
+            banner = _ler_banner_com_deadline(canal, timeout_total=10)
             if banner and banner.startswith("220"): return True
         except: pass
         finally:
@@ -676,7 +685,7 @@ def tentar_conexao_via_aracloud(worker_ctx, mx_host, timeout, provedor):
     try:
         canal = pool.acquire_channel(mx_ip, 25, timeout=timeout)
         if canal is None: return None, None
-        banner = _ler_banner_com_deadline(canal, timeout_total=max(10, timeout))
+        banner = _ler_banner_com_deadline(canal, timeout_total=max(8, timeout))
         if banner and banner.startswith("220"): return canal, banner
         fechar_canal(canal); return None, None
     except:
@@ -692,63 +701,61 @@ def obter_socket_para_mx(mx_list, provedor, worker_ctx):
     return None, None
 
 def handshake_smtp(sock, mx_host, worker_id, worker_ip, provedor):
-    """Faz handshake SMTP com suporte completo a TLS via MemoryBIO"""
+    """Handshake SMTP com timeout rígido"""
     ehlo = f"check.{provedor}"
     try:
+        sock.settimeout(8)
         sock.sendall(f"EHLO {ehlo}\r\n".encode())
-        ehlo_resp = recv_smtp(sock)
+        ehlo_resp = recv_smtp(sock, timeout=8)
         if not ehlo_resp or not ehlo_resp[0].startswith("250"): 
-            smtp_log_raw(worker_id, worker_ip, provedor, f"EHLO falhou: {ehlo_resp}")
             return sock, False
         ehlo_text = " ".join(ehlo_resp).upper()
         
         if "STARTTLS" in ehlo_text:
-            smtp_log_raw(worker_id, worker_ip, provedor, "Iniciando STARTTLS...")
             sock.sendall(b"STARTTLS\r\n")
-            tls_resp = recv_smtp(sock)
+            tls_resp = recv_smtp(sock, timeout=5)
             if tls_resp and tls_resp[0].startswith("220"):
                 try:
                     is_channel = isinstance(sock, paramiko.Channel)
                     if is_channel:
-                        # Usar SSLChannel para TLS em túnel SSH
-                        smtp_log_raw(worker_id, worker_ip, provedor, "Criando SSLChannel para túnel SSH...")
                         ssl_sock = SSLChannel(sock, mx_host)
-                        ssl_sock.do_handshake()
+                        if not ssl_sock.do_handshake(timeout=8):  # Timeout de 8s para handshake
+                            return sock, False
                         sock = ssl_sock
-                        smtp_log_raw(worker_id, worker_ip, provedor, "TLS handshake OK via MemoryBIO")
                     else:
                         ctx = criar_contexto_tls()
                         sock = ctx.wrap_socket(sock, server_hostname=mx_host)
                     
-                    # Novo EHLO após TLS
+                    sock.settimeout(8)
                     sock.sendall(f"EHLO {ehlo}\r\n".encode())
-                    ehlo_resp2 = recv_smtp(sock)
+                    ehlo_resp2 = recv_smtp(sock, timeout=8)
                     if not ehlo_resp2 or not ehlo_resp2[0].startswith("250"): 
-                        smtp_log_raw(worker_id, worker_ip, provedor, f"EHLO pós-TLS falhou: {ehlo_resp2}")
                         return sock, False
-                    smtp_log_raw(worker_id, worker_ip, provedor, f"EHLO pós-TLS OK: {ehlo_resp2[0][:50]}")
-                except Exception as e:
-                    smtp_log_raw(worker_id, worker_ip, provedor, f"TLS falhou: {str(e)[:100]}")
+                except:
                     return sock, False
             else: 
-                smtp_log_raw(worker_id, worker_ip, provedor, f"STARTTLS rejeitado: {tls_resp}")
                 return sock, False
-        else:
-            smtp_log_raw(worker_id, worker_ip, provedor, "Sem STARTTLS, continuando em texto plano")
-    except Exception as e:
-        smtp_log_raw(worker_id, worker_ip, provedor, f"Exceção no handshake: {str(e)[:100]}")
+    except:
         return sock, False
     return sock, True
 
 def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
+    """Validar batch com timeout máximo - ANTI-DEADLOCK"""
     worker_id = worker_ctx.get("worker_id", "---"); worker_ip = worker_ctx.get("ip", "---")
+    
+    start_time = time.time()
     sock, mx_host = obter_socket_para_mx(mx_list, provedor, worker_ctx)
     if sock is None: 
-        smtp_log_raw(worker_id, worker_ip, provedor, "Falha ao obter socket para MX")
         update_metrics(0, batch_failed=True, worker_id=worker_id, status="CONN_FAIL")
         return 0, True
     
     try:
+        # Verificar se já passou do tempo máximo
+        if time.time() - start_time > BATCH_MAX_TIME:
+            fechar_canal(sock)
+            update_metrics(0, batch_failed=True, worker_id=worker_id, status="TIMEOUT")
+            return 0, True
+        
         sock, hs_ok = handshake_smtp(sock, mx_host, worker_id, worker_ip, provedor)
         if not hs_ok:
             with GLOBAL["counters_lock"]:
@@ -760,11 +767,18 @@ def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
         with GLOBAL["counters_lock"]:
             GLOBAL["hs_ok"] += 1
         
+        # Verificar timeout novamente
+        if time.time() - start_time > BATCH_MAX_TIME:
+            fechar_canal(sock)
+            update_metrics(0, batch_failed=True, worker_id=worker_id, status="TIMEOUT")
+            return 0, True
+        
+        sock.settimeout(8)
         sock.sendall(b"MAIL FROM:<>\r\n")
-        mf_resp = recv_smtp(sock)
+        mf_resp = recv_smtp(sock, timeout=8)
         if not mf_resp or not mf_resp[0].startswith("250"):
             sock.sendall(b"MAIL FROM:<verify@check.local>\r\n")
-            mf_resp = recv_smtp(sock)
+            mf_resp = recv_smtp(sock, timeout=8)
             if not mf_resp or not mf_resp[0].startswith("250"): 
                 fechar_canal(sock)
                 update_metrics(0, batch_failed=True, worker_id=worker_id, status="MAIL_FAIL")
@@ -772,7 +786,7 @@ def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
 
         rcpt_cmds = b"".join(f"RCPT TO:<{email}>\r\n".encode() for email in batch_emails)
         sock.sendall(rcpt_cmds)
-        responses = recv_smtp_pipelined(sock, len(batch_emails), timeout=30)
+        responses = recv_smtp_pipelined(sock, len(batch_emails), timeout=20)
         
         unknowns_found = 0
         emails_to_process = batch_emails[:len(responses)] if len(responses) < len(batch_emails) else batch_emails
@@ -796,19 +810,20 @@ def validar_batch_emails(worker_ctx, provedor, mx_list, batch_emails):
         try: sock.sendall(b"RSET\r\n"); sock.sendall(b"QUIT\r\n")
         except: pass
         return unknowns_found, False
-    except Exception as e:
-        smtp_log_raw(worker_id, worker_ip, provedor, f"Exceção em validar_batch: {str(e)[:100]}")
+    except: 
         update_metrics(0, batch_failed=True, worker_id=worker_id, status="ERROR")
         return 0, True
     finally: fechar_canal(sock)
 
 def worker_loop_validacao(worker_ctx, provedores, mxs_map):
+    """Worker loop com watchdog integrado"""
     worker_id = worker_ctx.get("worker_id", "W?")
     prov_queue = list(provedores)
     random.shuffle(prov_queue)
     
     with GLOBAL["metrics_lock"]:
         GLOBAL["metrics"]["active_workers"] += 1
+        GLOBAL["metrics"]["workers_last_activity"][worker_id] = time.time()
     
     try:
         while prov_queue and not GLOBAL.get("emergency_stop"):
@@ -852,9 +867,52 @@ def worker_loop_validacao(worker_ctx, provedores, mxs_map):
             if novo_offset < total_emails: 
                 prov_queue.append(prov)
             
+            # Atualizar última atividade após cada batch
+            with GLOBAL["metrics_lock"]:
+                GLOBAL["metrics"]["workers_last_activity"][worker_id] = time.time()
+            
     finally:
         with GLOBAL["metrics_lock"]:
             GLOBAL["metrics"]["active_workers"] -= 1
+
+# --- WATCHDOG THREAD ---
+def watchdog_thread(workers_config, mxs_map):
+    """Watchdog para detectar e reiniciar workers travados"""
+    dizer("🐕 Watchdog iniciado - monitorando workers...")
+    STUCK_THRESHOLD = 180  # Se worker não atualizar em 3 minutos, está travado
+    worker_threads = {}
+    
+    while GLOBAL.get("monitor_running"):
+        time.sleep(30)
+        
+        now = time.time()
+        with GLOBAL["metrics_lock"]:
+            workers_status = dict(GLOBAL["metrics"]["workers_status"])
+            last_activity = dict(GLOBAL["metrics"]["workers_last_activity"])
+        
+        for worker_id, config in workers_config.items():
+            # Verificar se worker está travado
+            last_act = last_activity.get(worker_id, 0)
+            if last_act > 0 and (now - last_act) > STUCK_THRESHOLD:
+                dizer(f"  🚨 WORKER {worker_id} TRAVADO (>3min sem atividade) - Reiniciando...")
+                
+                # Reiniciar worker
+                if worker_id in worker_threads and worker_threads[worker_id].is_alive():
+                    dizer(f"  ⚠️ Thread anterior ainda viva, não podemos matá-la")
+                
+                # Criar nova thread
+                new_thread = threading.Thread(
+                    target=worker_loop_validacao, 
+                    args=(config, list(mxs_map.keys()), mxs_map), 
+                    daemon=True
+                )
+                worker_threads[worker_id] = new_thread
+                new_thread.start()
+                dizer(f"  ✅ Worker {worker_id} reiniciado")
+                
+                # Resetar atividade
+                with GLOBAL["metrics_lock"]:
+                    GLOBAL["metrics"]["workers_last_activity"][worker_id] = time.time()
 
 # --- DASHBOARD HTTP ---
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -881,6 +939,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             successful_batches = metrics["successful_batches"]
             failed_batches = metrics["failed_batches"]
             workers_status = metrics["workers_status"]
+            last_activity = metrics["workers_last_activity"]
         
         with GLOBAL["counters_lock"]:
             hs_ok = GLOBAL["hs_ok"]
@@ -892,9 +951,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         seconds = elapsed_sec % 60
         elapsed = f"{hours}h {minutes}m {seconds}s"
         
+        now = time.time()
         workers_html = ""
         for worker_id, status in workers_status.items():
-            workers_html += f'<div class="worker"><strong>{worker_id}</strong>: {status["status"]} ({status["last_update"]})</div>'
+            last_act = last_activity.get(worker_id, 0)
+            time_since = int(now - last_act) if last_act > 0 else 0
+            status_class = "ok" if time_since < 60 else "warning" if time_since < 180 else "stuck"
+            color = "#0f0" if status_class == "ok" else "#ff0" if status_class == "warning" else "#f00"
+            workers_html += f'<div class="worker" style="border-left-color: {color}"><strong>{worker_id}</strong>: {status["status"]} ({status["last_update"]}) - {time_since}s atrás</div>'
         
         if not workers_html:
             workers_html = "<p>Nenhum worker ativo</p>"
@@ -915,13 +979,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         .stat-value {{ font-size: 32px; font-weight: bold; color: #0f0; }}
         .workers {{ background: #2a2a2a; padding: 20px; border-radius: 10px; margin-top: 20px; }}
         .worker {{ padding: 10px; margin: 5px 0; background: #1a1a1a; border-left: 4px solid #0f0; }}
-        .progress {{ height: 30px; background: #333; border-radius: 15px; overflow: hidden; margin: 10px 0; }}
-        .progress-bar {{ height: 100%; background: linear-gradient(90deg, #0f0, #0a0); transition: width 0.3s; }}
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>🚀 VERISCOPE VALIDATOR - DASHBOARD</h1>
+        <h1>🚀 VERISCOPE VALIDATOR - DASHBOARD (Anti-Deadlock)</h1>
         
         <div class="stats-grid">
             <div class="stat-card">
@@ -959,13 +1021,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         </div>
         
         <div class="workers">
-            <h2>👷 Workers Status</h2>
+            <h2>👷 Workers Status (Verde: OK | Amarelo: Lento | Vermelho: Travado)</h2>
             {workers_html}
         </div>
         
         <div style="margin-top: 20px; text-align: center; color: #888;">
             <p>Tempo de execução: {elapsed}</p>
-            <p>Auto-refresh a cada 5 segundos</p>
+            <p>Auto-refresh a cada 5 segundos | Watchdog ativo</p>
         </div>
     </div>
 </body>
@@ -1010,7 +1072,7 @@ def main():
     os.makedirs(LOG_DIR, exist_ok=True); os.makedirs(BASE_LOCAL, exist_ok=True); os.makedirs(DIR_EMAILS, exist_ok=True)
     
     dizer("="*70)
-    dizer("VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V23.12-TURBO+DASHBOARD")
+    dizer("VERISCOPE VALIDATOR - USER_UNKNOWN HUNTER V24.12-ANTI-DEADLOCK")
     dizer(f"EXEC_ID: {execution_id} | BASE_DIR: {BASE_DIR}")
     dizer("="*70)
     
@@ -1041,17 +1103,24 @@ def main():
         dizer("❌ ERRO: Nenhum IP Aracloud com porta 25 aberta."); return
     
     workers = []
+    workers_config = {}
     with GLOBAL["aracloud_lock"]:
         for i, (nome, estado) in enumerate(GLOBAL["aracloud_contas"].items()):
-            workers.append({"worker_id": f"W{i+1:02d}", "ip": estado["ip"], "pool": estado["pool"], "conta": nome})
+            worker_id = f"W{i+1:02d}"
+            config = {"worker_id": worker_id, "ip": estado["ip"], "pool": estado["pool"], "conta": nome}
+            workers.append(config)
+            workers_config[worker_id] = config
     
-    dizer(f"🚀 INICIANDO {len(workers)} WORKERS (PIPELINING + RAM + DASHBOARD + TLS)...")
+    dizer(f"🚀 INICIANDO {len(workers)} WORKERS + WATCHDOG (PIPELINING + RAM + DASHBOARD + TLS + ANTI-DEADLOCK)...")
     threads = []
     for w in workers:
         t = threading.Thread(target=worker_loop_validacao, args=(w, list(mxs_map.keys()), mxs_map), daemon=True)
         threads.append(t); t.start()
     
     threading.Thread(target=unknowns_writer_thread, daemon=True).start()
+    
+    # Iniciar watchdog
+    threading.Thread(target=watchdog_thread, args=(workers_config, mxs_map), daemon=True).start()
     
     def time_limit_watcher():
         while GLOBAL.get("monitor_running") and not GLOBAL.get("emergency_stop"):
