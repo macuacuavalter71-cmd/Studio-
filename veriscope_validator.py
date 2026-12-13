@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE VALIDATOR V1.0 - RCPT-ONLY EMAIL VERIFICATION (HEADLESS)
+VERISCOPE VALIDATOR V1.1 - RCPT-ONLY EMAIL VERIFICATION (HEADLESS)
 ====================================================================
+CORREÇÃO V1.1: Caminhos dinâmicos (funciona em Colab E GitHub Actions).
+O /content já não é hardcoded - o código deteta um diretório gravável.
+
 OBJETIVO: Validar emails ANTES da campanha real. Sem DATA, sem corpo,
 sem deSEC, sem DNS, sem DKIM. Apenas:
     EHLO -> STARTTLS -> EHLO -> MAIL FROM -> RCPT TO -> RSET -> QUIT
@@ -11,9 +14,6 @@ sem deSEC, sem DNS, sem DKIM. Apenas:
 - 4xx temporario    -> retry queue / greylist queue
 - Upload periodico da blacklist para HF em:
       Valter3B/Campaign_Logs -> blacklists/user_unknowns_acumulado.csv
-  (mesmo caminho que a FASE 2D da campanha original le)
-
-ARQUITETURA: 11 IPs Primarios Aracloud | SSH Transport Pool | Bulk RCPT
 """
 import os
 import sys
@@ -88,6 +88,41 @@ except Exception:
     pass
 
 # ============================================================
+# CORREÇÃO V1.1 - DIRETÓRIO BASE DINÂMICO (Colab OU GitHub Actions)
+# ============================================================
+def _obter_base_dir():
+    """Encontra um diretório onde o processo tem permissão de escrita."""
+    candidatos = []
+    # 1) Colab: /content (se existir e for gravável)
+    candidatos.append("/content")
+    # 2) GitHub Actions: workspace
+    gh_ws = os.environ.get("GITHUB_WORKSPACE")
+    if gh_ws:
+        candidatos.append(gh_ws)
+    # 3) Home do utilizador
+    try:
+        candidatos.append(os.path.expanduser("~"))
+    except Exception:
+        pass
+    # 4) Último recurso
+    candidatos.append("/tmp")
+
+    for c in candidatos:
+        try:
+            os.makedirs(c, exist_ok=True)
+            teste = os.path.join(c, ".veriscope_write_test_" + str(os.getpid()))
+            with open(teste, "w") as f:
+                f.write("ok")
+            os.remove(teste)
+            return c
+        except Exception:
+            continue
+    return "/tmp"
+
+_BASE = _obter_base_dir()
+print("[PATHS] Diretório base escolhido: " + _BASE, flush=True)
+
+# ============================================================
 # CONSTANTES GLOBAIS
 # ============================================================
 CLEAR_SCREEN = "\033[2J\033[H"
@@ -136,7 +171,7 @@ SSH_CONNECT_TIMEOUT = 15
 SSH_TUNNEL_TIMEOUT = 15
 
 ARACLOUD_MGR_SINGLETON = None
-VALIDATOR_VERSION = "validator-rcpt-only-v1"
+VALIDATOR_VERSION = "validator-rcpt-only-v1.1"
 
 # Limites de RCPT por provedor (aprendidos na campanha real)
 RCPT_LIMITS = {
@@ -184,16 +219,16 @@ PROVEDORES_ASIATICOS = {
 }
 
 # ============================================================
-# CAMINHOS
+# CAMINHOS (CORRIGIDOS - derivados de _BASE)
 # ============================================================
-BASE_LOCAL = "/content/validator_v1"
-DIR_EMAILS = "/content/emails_db"          # mesmo path da campanha (reutiliza ficheiros)
+BASE_LOCAL = os.path.join(_BASE, "validator_v1")
+DIR_EMAILS = os.path.join(_BASE, "emails_db")
 LOG_DIR = os.path.join(BASE_LOCAL, "logs")
-DIR_REPO = "/content/trader_repo"
-DIR_ARACLOUD = "/content/aracloud"
+DIR_REPO = os.path.join(_BASE, "trader_repo")
+DIR_ARACLOUD = os.path.join(_BASE, "aracloud")
 
 UNKNOWN_FILE_LOCAL = os.path.join(BASE_LOCAL, "user_unknowns_acumulado.csv")
-SAIDA_UNKNOWN = "/content/user_unknowns_final.csv"
+SAIDA_UNKNOWN = os.path.join(_BASE, "user_unknowns_final.csv")
 
 CP_FASES = os.path.join(BASE_LOCAL, "cp_fases.json")
 CP_PROVEDORES = os.path.join(BASE_LOCAL, "cp_provedores.json")
@@ -292,6 +327,7 @@ class CheckpointManager:
             "validacao": CP_VALIDACAO, "config": CP_CONFIG,
             "aracloud": CP_ARACLOUD, "rate_limits": CP_RATE_LIMITS,
         }
+        os.makedirs(BASE_LOCAL, exist_ok=True)
         self._carregar_tudo()
 
     def _carregar_tudo(self):
@@ -608,20 +644,26 @@ def fases_faltantes_para_validacao():
     return faltam
 
 def limpar_logs_antigos(preservar_saida=True):
-    if os.path.exists(LOG_DIR):
-        shutil.rmtree(LOG_DIR, ignore_errors=True)
-    os.makedirs(LOG_DIR, exist_ok=True)
-    os.makedirs(BASE_LOCAL, exist_ok=True)
-    os.makedirs(DIR_EMAILS, exist_ok=True)
-    if not preservar_saida:
-        for f in [SAIDA_UNKNOWN]:
-            try:
-                if os.path.exists(f):
-                    os.remove(f)
-            except Exception:
-                pass
+    try:
+        if os.path.exists(LOG_DIR):
+            shutil.rmtree(LOG_DIR, ignore_errors=True)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        os.makedirs(BASE_LOCAL, exist_ok=True)
+        os.makedirs(DIR_EMAILS, exist_ok=True)
+        os.makedirs(DIR_ARACLOUD, exist_ok=True)
+        if not preservar_saida:
+            for f in [SAIDA_UNKNOWN]:
+                try:
+                    if os.path.exists(f):
+                        os.remove(f)
+                except Exception:
+                    pass
+    except Exception as e:
+        print("[AVISO] limpar_logs_antigos: " + str(e)[:120], flush=True)
 
-def espaco_disco_livre_gb(path="/content"):
+def espaco_disco_livre_gb(path=None):
+    if path is None:
+        path = _BASE
     try:
         st = os.statvfs(path)
         return (st.f_bavail * st.f_frsize) / float(1024 ** 3)
@@ -657,6 +699,7 @@ def upload_all_checkpoints_to_hf():
 def download_all_checkpoints_from_hf():
     dizer("[HF SYNC] A baixar checkpoints do validator do HuggingFace...")
     try:
+        os.makedirs(BASE_LOCAL, exist_ok=True)
         for nome, path in CHECKPOINT.paths.items():
             try:
                 local = hf_hub_download(repo_id=HF_LOGS_REPO,
@@ -1307,11 +1350,9 @@ def upload_unknowns_hf():
         return
     try:
         api = HfApi(token=HF_TOKEN)
-        # 1) caminho canónico que a campanha original lê (FASE 2D)
         api.upload_file(path_or_fileobj=UNKNOWN_FILE_LOCAL,
                         path_in_repo="blacklists/user_unknowns_acumulado.csv",
                         repo_id=HF_LOGS_REPO, repo_type="dataset", token=HF_TOKEN)
-        # 2) cópia datada
         ts = datetime.now().strftime('%Y%m%d_%H%M%S')
         api.upload_file(path_or_fileobj=UNKNOWN_FILE_LOCAL,
                         path_in_repo="results/user_unknowns_acumulado_" + ts + ".csv",
@@ -1682,7 +1723,6 @@ def get_timeout(provedor):
     return SMTP_TIMEOUT
 
 def handshake_smtp(sock, mx_host, worker_id="---", worker_ip="---", provedor="---"):
-    """EHLO -> STARTTLS -> EHLO. Sem MAIL FROM aqui. Retorna (sock, ok)."""
     ehlo = "mx.veriscope-validator.net"
     t0 = time.time()
     try:
@@ -1720,7 +1760,6 @@ def handshake_smtp(sock, mx_host, worker_id="---", worker_ip="---", provedor="--
                     else:
                         ctx = criar_contexto_tls()
                         sock = ctx.wrap_socket(sock, server_hostname=mx_host)
-                    # [C1] Validar o 2º EHLO pós-STARTTLS
                     sock.sendall(("EHLO " + ehlo + "\r\n").encode())
                     ehlo2_resp = recv_smtp(sock)
                     if not ehlo2_resp or not ehlo2_resp[0].startswith("250"):
@@ -1739,7 +1778,6 @@ def handshake_smtp(sock, mx_host, worker_id="---", worker_ip="---", provedor="--
             else:
                 reason = tls_resp[0] if tls_resp else "sem resposta"
                 smtp_log_raw(worker_id, worker_ip, provedor, "  ⚠️ STARTTLS rejeitado: " + str(reason))
-                # segue sem TLS (alguns servidores aceitam RCPT sem TLS)
     except Exception as e:
         smtp_log_raw(worker_id, worker_ip, provedor, "  💥 Handshake excecao: " + repr(e)[:140])
         with GLOBAL["stats_lock"]:
@@ -2255,7 +2293,6 @@ class RetryQueue:
         if attempts > MAX_RETRY_ATTEMPTS:
             with GLOBAL["stats_lock"]:
                 GLOBAL["val_abandonados"] += 1
-            GLOBAL.pop(("retry_attempts_map"), None)
             try:
                 GLOBAL["retry_attempts_map"].pop((provedor, email), None)
             except Exception:
@@ -2464,13 +2501,11 @@ def verificar_provedor(task):
                     janela_set.add(email)
                     janela.append(email)
 
-            # recuperar retries prontos
             for retry_email, retry_prov, retry_attempts in RETRY_QUEUE.obter_prontos(max_items=500):
                 if retry_prov == prov and retry_email not in janela_set:
                     janela_set.add(retry_email)
                     janela.append(retry_email)
 
-            # recuperar greylist prontos
             for g_item in obter_greylist_prontos(prov, max_items=500):
                 if g_item["email"] not in janela_set:
                     janela_set.add(g_item["email"])
@@ -2608,7 +2643,6 @@ def verificar_provedor(task):
                             smtp_message = " ".join(rr)
 
                             if rr[0].startswith("250") or rr[0].startswith("251") or rr[0].startswith("252"):
-                                # EMAIL VÁLIDO — não grava nada, apenas conta
                                 res["validados"] += 1
                                 with GLOBAL["stats_lock"]:
                                     GLOBAL["val_validos"] += 1
@@ -2663,7 +2697,6 @@ def verificar_provedor(task):
                                     res["circuit_breaker"] = True
                                     break
                                 else:
-                                    # PERMANENTE / QUOTA / INVALID_DOMAIN / TLS_OBRIGATORIO
                                     res["rejeitados"] += 1
                                     with GLOBAL["stats_lock"]:
                                         GLOBAL["val_5xx"] += 1
@@ -2711,7 +2744,6 @@ def verificar_provedor(task):
                                                     unknowns_iniciais + res["unknowns"],
                                                     concluido=False, total_linhas=total_linhas)
 
-        # fim while principal
         if linhas_consumidas >= total_linhas and pendencias_provedor(prov) == 0:
             res["concluido"] = True
     except Exception:
@@ -2791,12 +2823,7 @@ def worker_loop_validacao(worker_ctx, mxs, senders):
                                  "🛑 Circuit breaker - provedor re-enfileirado apos cooldown")
                     providers_queue.append(prov)
                     continue
-                with GLOBAL["cooldown_lock"]:
-                    em_cool = GLOBAL["provedor_cooldown"].get(prov, 0) > time.time()
-                if not em_cool:
-                    providers_queue.append(prov)
-                else:
-                    providers_queue.append(prov)
+                providers_queue.append(prov)
             except Exception as e:
                 debug_log("worker_loop " + worker_id + " " + prov + ": " + str(e)[:160])
                 ciclos_sem_envio += 1
@@ -2992,7 +3019,7 @@ def main():
     threading.Thread(target=upload_unknowns_periodico, daemon=True).start()
     time.sleep(1)
 
-    dizer("VERISCOPE VALIDATOR V1.0 [" + execution_id + "]")
+    dizer("VERISCOPE VALIDATOR V1.1 [" + execution_id + "]")
     dizer("MODO: RCPT-ONLY | EHLO->STARTTLS->EHLO->MAIL FROM->RCPT->RSET->QUIT | SEM DATA")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
 
@@ -3108,8 +3135,7 @@ def main():
         print("VALIDAÇÃO TERMINADA - " + str(GLOBAL.get('exec_id')), flush=True)
         print("  RCPT tentados    : " + "{:,}".format(tent_f), flush=True)
         print("  ✅ Válidos        : " + "{:,}".format(val_f), flush=True)
-        print("  👻 USER_UNKNOWN   : " + "{:,}".format(uk_f) +
-              " (novos nesta run)", flush=True)
+        print("  👻 USER_UNKNOWN   : " + "{:,}".format(uk_f) + " (novos nesta run)", flush=True)
         print("  👻 Blacklist total: " + "{:,}".format(uk_total_f), flush=True)
         print("  ⏳ Temporários    : " + "{:,}".format(temp_f), flush=True)
         print("  ❌ Rejeitados     : " + "{:,}".format(rej_f), flush=True)
