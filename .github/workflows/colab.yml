@@ -1,49 +1,38 @@
 name: validator_run
-
 on:
   workflow_dispatch:
   repository_dispatch:
     types: [validator_restart]
   schedule:
-    # reinício automático de segurança (caso o auto-restart falhe)
     - cron: "0 0 * * *"
-
 concurrency:
   group: veriscope-validator
   cancel-in-progress: false
-
 jobs:
   validator:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -q requests dnspython cryptography pandas pyarrow \
-                         huggingface_hub psutil pysocks paramiko
-
-      - name: Run VERISCOPE Validator (RCPT-only)
+          pip install -q requests dnspython pandas pyarrow huggingface_hub psutil pysocks paramiko
+      - name: Run VERISCOPE Validator
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GITHUB_PAT: ${{ secrets.GH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python veriscope_validator.py
-
-      - name: Upload outputs (backup local)
+      - name: Upload outputs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: validator_outputs
           path: |
-            /content/validator_v1/user_unknowns_acumulado.csv
-            /content/user_unknowns_final.csv
+            ${{ github.workspace }}/validator_v1/user_unknowns_acumulado.csv
+            ${{ github.workspace }}/user_unknowns_final.csv
           if-no-files-found: ignore
