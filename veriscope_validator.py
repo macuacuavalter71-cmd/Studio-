@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE VALIDATOR V1.3 - RCPT-ONLY USER_UNKNOWN VERIFICATION
+VERISCOPE VALIDATOR V1.4 - RCPT-ONLY USER_UNKNOWN VERIFICATION
 BASE: VERISCOPE V23.12 - convertido para validacao (sem DATA/DNS/deSEC/DKIM)
 MODO: EHLO -> STARTTLS -> EHLO -> MAIL FROM -> RCPT TO -> RSET -> QUIT
 
-CORRECOES:
+CORRECOES V1.4:
 [F1] Caminhos dinamicos (Colab + GitHub Actions)
-[F2] FASE 6 nao bloqueia - filtra provedores com ficheiro
+[F2] FASE 6 nao bloqueia - filtra provedores com ficheiro no disco
 [F3] fout.flush()/fsync() DENTRO do with open() (bug critico: 0 ficheiros criados)
-[F4] Threshold FASE2C: basta >= 1 ficheiro
+[F4] Removido meta_janela e limites de identidade (processa ate ao EOF)
+[F5] 5 Workers por IP (50 workers totais) + SSH Pool expandido + Delay 0.05s
 """
 import os, sys, ssl, time, socket, json, tempfile, ipaddress
 
@@ -81,16 +82,15 @@ USAR_SNAPSHOT_PRIMEIRO = True
 SMTP_TIMEOUT = 15
 SMTP_TIMEOUT_ASIATICO = 30
 SMTP_RECV_TIMEOUT = 30
-DELAY_ENTRE_RCPT = 0.3
+DELAY_ENTRE_RCPT = 0.05  # [F5] Reduzido para velocidade maxima
 MAX_RCPT_POR_CONEXAO = 100
 ESPERA_POOL_ANTES_ENVIO = 300
 MAX_RETRY_ATTEMPTS = 4
 RETRY_BACKOFF_BASE = 30
 RETRY_BACKOFF_MULTIPLIER = 2.0
-CHECKPOINT_SAVE_INTERVAL = 1000
+CHECKPOINT_SAVE_INTERVAL = 2000
 CHECKPOINT_TIME_INTERVAL = 3600
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
-MAX_IPS_POR_CONTA = 1
 SSH_CONNECT_TIMEOUT = 15
 GREYLIST_DELAY_1 = 120
 GREYLIST_DELAY_2 = 240
@@ -528,7 +528,6 @@ def marcar_fase(chave,ok,detalhe=""):
     CHECKPOINT.atualizar_fase(chave,ok,detalhe)
     dizer(("[OK] " if ok else "[FALHOU] ")+chave+" -> "+str(detalhe)[:150])
 
-# [F4] Threshold: basta >= 1 ficheiro
 def validar_fase2c_no_disco(provedores):
     if not provedores: return 0,False
     ok=0
@@ -551,9 +550,6 @@ def espaco_disco_livre_gb(path=None):
         return (st.f_bavail*st.f_frsize)/float(1024**3)
     except Exception: return -1.0
 
-# ============================================================
-# DASHBOARD
-# ============================================================
 def render_dashboard_text():
     if not GLOBAL: return
     el=max(0.001,time.time()-GLOBAL["start_time"])
@@ -662,9 +658,6 @@ def check_stop_file():
         GLOBAL["emergency_stop"]=True; return True
     return False
 
-# ============================================================
-# FASE 0 - IP
-# ============================================================
 def obter_ip_colab():
     definir_fase("FASE 0 - IP do Colab + blacklists")
     config=CHECKPOINT.obter_config()
@@ -698,9 +691,6 @@ def verificar_blacklists(ip):
     if listado: dizer("AVISO: IP listado em: "+", ".join(listado))
     else: dizer("IP limpo em "+str(len(listas))+" listas")
 
-# ============================================================
-# FASE 1 - SENDERS (MAIL FROM)
-# ============================================================
 def carregar_senders():
     definir_fase("FASE 1 - Remetentes MAIL FROM")
     if fase_ja_completa("FASE1_SENDERS") and GLOBAL.get("senders"):
@@ -751,9 +741,6 @@ def listar_ficheiros_repo():
             ultima=e; time.sleep(10*(t+1))
     raise ultima if ultima else RuntimeError("fail")
 
-# ============================================================
-# FASE 2B - PROVEDORES + MX
-# ============================================================
 def descobrir_provedores_reais():
     definir_fase("FASE 2B - Provedores + MX")
     todos=listar_ficheiros_repo(); provs=set()
@@ -787,9 +774,6 @@ def resolver_mxs_paralelo(provedores):
     marcar_fase("FASE2B_MX",len(out)>0,str(len(out))+"/"+str(len(provedores)))
     return out
 
-# ============================================================
-# FASE 2C - DOWNLOAD EMAILS  [F3 FIX CRITICO]
-# ============================================================
 def _heartbeat_snapshot(ev):
     ultimo=-1
     while not ev.is_set():
@@ -970,9 +954,6 @@ def processar_provedor_emails(args):
         GLOBAL["prov_processed"]+=1; GLOBAL["emails_read"]+=total
     return prov,total
 
-# ============================================================
-# FASE 2D - BLACKLIST
-# ============================================================
 def baixar_unknowns_acumulado():
     definir_fase("FASE 2D - Blacklist USER_UNKNOWN")
     unknowns=set()
@@ -1026,10 +1007,10 @@ def upload_unknowns_hf():
     except Exception as e: dizer("  AVISO upload blacklist: "+str(e)[:100])
 
 # ============================================================
-# SSH TRANSPORT POOL (original V23.12)
+# SSH TRANSPORT POOL [F5] EXPANDIDO
 # ============================================================
 class SSHTransportPool:
-    def __init__(self,relay_ip,ssh_kwargs,max_ch=20,max_tr=4,max_dest=3):
+    def __init__(self,relay_ip,ssh_kwargs,max_ch=50,max_tr=4,max_dest=15):
         self.relay_ip=relay_ip; self.ssh_kwargs=ssh_kwargs
         self.max_ch=max_ch; self.max_tr=max_tr; self.max_dest=max_dest
         self._transports=[]; self._condition=threading.Condition(threading.RLock())
@@ -1268,9 +1249,6 @@ def ip_publico_valido(ip):
     if a==198 and b in (18,19): return False
     return True
 
-# ============================================================
-# ARACLOUD MANAGER (original V23.12, sem DKIM assignment)
-# ============================================================
 class AracloudManager:
     def __init__(self):
         self.auth_url=ARACLOUD_AUTH_URL; self.tokens={}; self.compute_urls={}; self.network_urls={}
@@ -1462,7 +1440,6 @@ class AracloudManager:
         smtp_ok=probe_smtp_outbound(pool)
         conta_estado["smtp_ok"]=smtp_ok
         if not smtp_ok:
-            dizer("  "+nome+" ("+primary_ip+"): PORTA 25 BLOQUEADA - quarentena")
             with GLOBAL["vps_quarantine_lock"]:
                 GLOBAL["vps_quarantine"][primary_ip]={"nome":nome,"motivo":"porta 25 bloqueada"}
         else:
@@ -1505,9 +1482,6 @@ def probe_smtp_outbound(pool):
                 except Exception: pass
     return False
 
-# ============================================================
-# SMTP HELPERS (original V23.12)
-# ============================================================
 def recv_smtp(sock,timeout=None):
     if timeout is None: timeout=SMTP_RECV_TIMEOUT
     deadline=time.time()+timeout; buf=b""; lines=[]
@@ -1594,7 +1568,7 @@ class RetryQueue:
         with self.lock: self.items.append((email,provedor,attempts,time.time()+delay))
         with GLOBAL["stats_lock"]: GLOBAL["smtp_retries"]+=1
         return True
-    def obter_prontos(self,max_items=200):
+    def obter_prontos(self,max_items=500):
         agora=time.time(); prontos=[]
         with self.lock:
             remaining=deque()
@@ -1603,6 +1577,8 @@ class RetryQueue:
                 else: remaining.append(item)
             self.items=remaining
         return prontos
+    def pendentes_provedor(self,provedor):
+        with self.lock: return sum(1 for it in self.items if it[1]==provedor)
 RETRY_QUEUE = RetryQueue()
 
 def adicionar_greylist(provedor,emails_batch,tentativa):
@@ -1612,7 +1588,7 @@ def adicionar_greylist(provedor,emails_batch,tentativa):
         for em in emails_batch:
             GLOBAL["greylist_queue"][provedor].append({"email":em,"tentativa":tentativa,"retry_em":time.time()+delay})
 
-def obter_greylist_prontos(provedor,max_items=200):
+def obter_greylist_prontos(provedor,max_items=500):
     agora=time.time(); prontos=[]
     with GLOBAL["greylist_lock"]:
         fila=GLOBAL["greylist_queue"].get(provedor,[]); restantes=[]
@@ -1621,6 +1597,12 @@ def obter_greylist_prontos(provedor,max_items=200):
             else: restantes.append(item)
         GLOBAL["greylist_queue"][provedor]=restantes
     return prontos
+
+def greylist_pendentes(provedor):
+    with GLOBAL["greylist_lock"]: return len(GLOBAL["greylist_queue"].get(provedor,[]))
+
+def pendencias_provedor(provedor):
+    return RETRY_QUEUE.pendentes_provedor(provedor) + greylist_pendentes(provedor)
 
 def salvar_checkpoint_smtp():
     try:
@@ -1634,23 +1616,23 @@ def salvar_checkpoint_smtp():
             snap=dict(GLOBAL.get("por_provedor",{}))
         CHECKPOINT.salvar_por_provedor(snap)
         with GLOBAL["stats_lock"]: GLOBAL["smtp_aceites_ultima_checkpoint"]=uk_atual
-    except Exception: pass
+    except Exception as e: debug_log("salvar_checkpoint_smtp: "+str(e))
 
 def talvez_salvar_checkpoint():
     with GLOBAL["stats_lock"]:
         diff=GLOBAL["smtp_aceites"]-GLOBAL.get("smtp_aceites_ultima_checkpoint",0)
     if diff>=CHECKPOINT_SAVE_INTERVAL: salvar_checkpoint_smtp()
 
-def handshake_smtp(sock,mx_host,worker_id="---",worker_ip="---",provedor="---"):
+def handshake_smtp(sock,conta,mx_host,wid="---",wip="---",prov="---"):
     ehlo=ehlo_host_valido(); t0=time.time()
     try:
         cmd="EHLO "+ehlo+"\r\n"
         sock.sendall(cmd.encode())
-        smtp_log_raw(worker_id,worker_ip,provedor,"  -> "+cmd.strip())
+        smtp_log_raw(wid,wip,prov,"  -> "+cmd.strip())
         ehlo_resp=recv_smtp(sock)
         dt=time.time()-t0
         ehlo_text="\n".join(ehlo_resp) if ehlo_resp else ""
-        smtp_log_raw(worker_id,worker_ip,provedor,"   <- EHLO ("+"{:.1f}".format(dt)+"s): "+ehlo_text[:150])
+        smtp_log_raw(wid,wip,prov,"   <- EHLO ("+"{:.1f}".format(dt)+"s): "+ehlo_text[:150])
         if not ehlo_resp:
             if dt>=(SMTP_RECV_TIMEOUT-2):
                 with GLOBAL["stats_lock"]: GLOBAL["hs_fail_timeout"]=GLOBAL.get("hs_fail_timeout",0)+1
@@ -1675,7 +1657,6 @@ def handshake_smtp(sock,mx_host,worker_id="---",worker_ip="---",provedor="---"):
                         with GLOBAL["stats_lock"]: GLOBAL["hs_fallback_direct"]=GLOBAL.get("hs_fallback_direct",0)+1
                     else:
                         ctx=criar_contexto_tls(); sock=ctx.wrap_socket(sock,server_hostname=mx_host)
-                    # [C1] Validar 2o EHLO pos-TLS
                     sock.sendall(("EHLO "+ehlo+"\r\n").encode())
                     ehlo2=recv_smtp(sock)
                     if not ehlo2 or not ehlo2[0].startswith("250"):
@@ -1716,94 +1697,116 @@ def agregar_por_provedor(prov,res):
     return dict(atual)
 
 # ============================================================
-# NUCLEO: VALIDAR PROVEDOR (RCPT-ONLY, SEM DATA)
+# NUCLEO: VALIDAR PROVEDOR (RCPT-ONLY, SEM META_JANELA) [F4]
 # ============================================================
 def validar_para_provedor(task):
     prov,mx_list,senders_pool,worker_ctx=task
-    wid=worker_ctx.get("worker_id","---") if worker_ctx else "---"
-    wip=worker_ctx.get("ip","---") if worker_ctx else "---"
+    wid=worker_ctx.get("worker_id","---"); wip=worker_ctx.get("ip","---")
     path=os.path.join(DIR_EMAILS,prov+".txt")
-    res={"provedor":prov,"aceites":0,"tentados":0,"rejeitados":0,"erros":0,"user_unknown":0,
-         "via_aracloud":0,"smtp_4xx":0,"smtp_5xx":0,"smtp_retries":0,"concluido":False,"circuit_breaker":False}
-    if not os.path.exists(path) or os.path.getsize(path)==0 or not senders_pool:
-        return res
+    res={"provedor":prov,"aceites":0,"tentados":0,"rejeitados":0,"erros":0,"user_unknown":0,"via_aracloud":0,"smtp_4xx":0,"smtp_5xx":0,"smtp_retries":0,"concluido":False,"circuit_breaker":False}
+
+    if not os.path.exists(path) or os.path.getsize(path)==0 or not senders_pool: return res
+
     with GLOBAL["cooldown_lock"]:
         if GLOBAL["provedor_cooldown"].get(prov,0)>time.time(): return res
+
     total_linhas=0
     try:
         with open(path,"r",encoding="utf-8",errors="ignore") as f:
             for _ in f: total_linhas+=1
     except Exception: total_linhas=0
+
     cp_info=CHECKPOINT.obter_provedor_index(prov)
     offset_inicial=0; aceites_iniciais=0
     if cp_info:
         offset_inicial=cp_info.get("offset",0); aceites_iniciais=cp_info.get("aceites",0)
     if cp_info and (cp_info.get("concluido",False) or (total_linhas>0 and offset_inicial>=total_linhas)):
         res["concluido"]=True; return res
+
     rcpt_limit=obter_batch_size(prov)
-    smtp_log_raw(wid,wip,prov,"=== INICIO VALIDACAO: "+prov+" | offset="+str(offset_inicial)+"/"+str(total_linhas)+" ===")
+    
     try: fh=open(path,"r",encoding="utf-8",errors="ignore")
     except Exception: return res
+
     linhas_consumidas=offset_inicial
     try:
         for _ in range(offset_inicial):
             if not fh.readline(): break
     except Exception: pass
+
     sender_idx=random.randint(0,max(0,len(senders_pool)-1))
-    prover_abort=False; conn_fails=0
+    prover_abort=False; conn_fails_seguidos=0; ciclos_espera=0
+
     try:
+        # [F4] SEM META_JANELA! Processa ate ao EOF.
         while not GLOBAL.get("emergency_stop") and not prover_abort:
             if check_stop_file(): break
+            
             janela_bruta=[l.strip() for l in islice(fh,EMAILS_JANELA_ENVIO)]
+            if not janela_bruta:
+                if linhas_consumidas>=total_linhas:
+                    if pendencias_provedor(prov)>0 and ciclos_espera<60:
+                        ciclos_espera+=1; time.sleep(30); continue
+                    res["concluido"]=True
+                break
+                
             linhas_consumidas+=len(janela_bruta)
-            janela=[]
+            janela=[]; janela_set=set()
             for email in janela_bruta:
                 if not email or "@" not in email: continue
                 email=email.lower().strip()
                 if email.startswith("@") or email.endswith("@"): continue
                 with GLOBAL["user_unknowns_lock"]:
                     if email in GLOBAL["user_unknowns"]: continue
-                janela.append(email)
-            for re_mail,re_prov,re_att in RETRY_QUEUE.obter_prontos(max_items=200):
-                if re_prov==prov and re_mail not in janela:
-                    janela.append(re_mail)
-                    with GLOBAL["stats_lock"]:
-                        GLOBAL.setdefault("retry_attempts_map",{})[(prov,re_mail)]=re_att
-            for g_item in obter_greylist_prontos(prov,max_items=200):
-                if g_item["email"] not in janela: janela.append(g_item["email"])
-            if not janela: break
+                if email not in janela_set:
+                    janela_set.add(email); janela.append(email)
+
+            for retry_email,retry_prov,retry_attempts in RETRY_QUEUE.obter_prontos(max_items=500):
+                if retry_prov==prov and retry_email not in janela_set:
+                    janela_set.add(retry_email); janela.append(retry_email)
+            for g_item in obter_greylist_prontos(prov,max_items=500):
+                if g_item["email"] not in janela_set:
+                    janela_set.add(g_item["email"]); janela.append(g_item["email"])
+
+            if not janela: continue
+
             random.shuffle(janela)
             fila=deque(janela)
+
             while fila and not GLOBAL.get("emergency_stop") and not prover_abort:
                 if check_stop_file(): break
+                
                 sock,mx_host,via=obter_socket_para_mx(mx_list,prov,worker_ctx)
                 if sock is None:
-                    res["erros"]+=1; conn_fails+=1
+                    res["erros"]+=1; conn_fails_seguidos+=1
                     with GLOBAL["stats_lock"]: GLOBAL["smtp_erros"]+=1
-                    if conn_fails>=20:
+                    if conn_fails_seguidos>=20:
                         prover_abort=True; res["circuit_breaker"]=True
                         with GLOBAL["cooldown_lock"]: GLOBAL["provedor_cooldown"][prov]=time.time()+1800
                         break
                     time.sleep(1.0); continue
-                conn_fails=0
+                
+                conn_fails_seguidos=0
                 with GLOBAL["stats_lock"]: GLOBAL["smtp_conexoes"]+=1
+
                 sock,hs_ok=handshake_smtp(sock,mx_host,wid,wip,prov)
                 if not hs_ok:
                     res["erros"]+=1
                     with GLOBAL["stats_lock"]: GLOBAL["smtp_erros"]+=1
                     fechar_canal(sock); continue
-                # LOOP de transacoes: MAIL FROM -> RCPT -> RSET
+
+                # Loop de transacoes na mesma conexao
                 while fila and not GLOBAL.get("emergency_stop") and not prover_abort:
                     if check_stop_file(): break
-                    sender=senders_pool[sender_idx%len(senders_pool)]; sender_idx+=1
+                    
+                    sender=senders_pool[sender_idx%len(senders_pool)]
+                    sender_idx+=1
+
                     mr_ok=False
                     try:
                         sock.sendall(("MAIL FROM: <"+sender['sender_email']+">\r\n").encode())
-                        smtp_log_raw(wid,wip,prov,"  -> MAIL FROM: <"+sender['sender_email']+")>")
                         mr=recv_smtp(sock)
-                        smtp_log_raw(wid,wip,prov,"   <- MAIL FROM: "+str(mr)[:140])
                         if not mr:
-                            # [C2] Drop de conexao no MAIL FROM
                             res["smtp_4xx"]+=1
                             with GLOBAL["stats_lock"]: GLOBAL["smtp_4xx"]+=1
                             with GLOBAL["cooldown_lock"]: GLOBAL["provedor_cooldown"][prov]=time.time()+300
@@ -1812,49 +1815,44 @@ def validar_para_provedor(task):
                         else:
                             codigo=0
                             try: codigo=int(mr[0][:3])
-                            except Exception: pass
-                            classe,_m=classificar_resposta_smtp(codigo," ".join(mr) if mr else "",prov)
+                            except: pass
+                            classe,_m=classificar_resposta_smtp(codigo," ".join(mr),prov)
                             if classe=="TLS_OBRIGATORIO":
-                                with GLOBAL["stats_lock"]: GLOBAL["hs_fail_tls_required"]=GLOBAL.get("hs_fail_tls_required",0)+1
-                                fechar_canal(sock)
-                                res["erros"]+=1
-                                with GLOBAL["stats_lock"]: GLOBAL["smtp_erros"]+=1
-                                break
+                                fechar_canal(sock); res["erros"]+=1; break
                     except Exception:
-                        fechar_canal(sock)
-                        res["erros"]+=1
-                        with GLOBAL["stats_lock"]: GLOBAL["smtp_erros"]+=1
-                        break
+                        fechar_canal(sock); res["erros"]+=1; break
+                    
                     if not mr_ok: break
-                    with GLOBAL["rcpt_lock"]: lr=GLOBAL["rcpt_aprendido"].get(prov)
-                    bs=min(lr or rcpt_limit,len(fila),MAX_RCPT_POR_CONEXAO)
-                    if bs<=0: bs=min(1,len(fila))
+
+                    bs=min(rcpt_limit,len(fila),MAX_RCPT_POR_CONEXAO)
+                    if bs<=0: bs=1
                     batch=[fila.popleft() for _ in range(bs)]
                     if not batch: break
+
                     res["tentados"]+=len(batch)
                     with GLOBAL["stats_lock"]: GLOBAL["smtp_tentativas"]+=len(batch)
-                    aceitos=[]; rcpt_erro_fatal=False; greylist_batch=[]; too_many=False
+
+                    aceitos=[]; rcpt_erro_fatal=False; greylist_batch=[]; too_many_detectado=False
+
                     for em in batch:
                         if GLOBAL.get("emergency_stop") or prover_abort: break
                         try:
                             sock.sendall(("RCPT TO: <"+em+">\r\n").encode())
-                            smtp_log_raw(wid,wip,prov,"  -> RCPT TO: <"+em+">")
                             rr=recv_smtp(sock)
-                            smtp_log_raw(wid,wip,prov,"   <- RCPT: "+str(rr)[:140])
                             if not rr:
-                                # [C2] Drop de conexao no RCPT
                                 res["smtp_4xx"]+=1
                                 with GLOBAL["stats_lock"]: GLOBAL["smtp_4xx"]+=1
                                 with GLOBAL["cooldown_lock"]: GLOBAL["provedor_cooldown"][prov]=time.time()+300
                                 rcpt_erro_fatal=True; prover_abort=True; break
+                            
                             smtp_code=0
                             try: smtp_code=int(rr[0][:3])
-                            except Exception: pass
-                            smtp_message=" ".join(rr)
+                            except: pass
+                            
                             if rr[0].startswith("250") or rr[0].startswith("251") or rr[0].startswith("252"):
-                                aceitos.append(em)  # EMAIL VALIDO - nao grava, apenas conta
+                                aceitos.append(em)
                             else:
-                                classe,motivo=classificar_resposta_smtp(smtp_code,smtp_message,prov)
+                                classe,motivo=classificar_resposta_smtp(smtp_code," ".join(rr),prov)
                                 if classe=="USER_UNKNOWN":
                                     res["user_unknown"]+=1
                                     with GLOBAL["stats_lock"]: GLOBAL["smtp_user_unknown"]+=1
@@ -1866,7 +1864,7 @@ def validar_para_provedor(task):
                                 elif classe=="TOO_MANY":
                                     res["smtp_4xx"]+=1
                                     with GLOBAL["stats_lock"]: GLOBAL["smtp_4xx"]+=1
-                                    too_many=True
+                                    too_many_detectado=True
                                     with GLOBAL["stats_lock"]:
                                         prev_att=GLOBAL.setdefault("retry_attempts_map",{}).get((prov,em),0)
                                     RETRY_QUEUE.adicionar(em,prov,attempts=prev_att+1)
@@ -1880,20 +1878,18 @@ def validar_para_provedor(task):
                                     res["smtp_5xx"]+=1
                                     with GLOBAL["stats_lock"]: GLOBAL["smtp_5xx"]+=1
                                     res["rejeitados"]+=1
-                                    with GLOBAL["stats_lock"]: GLOBAL["smtp_rejeitados"]+=1
                                     rcpt_erro_fatal=True; prover_abort=True; break
                                 else:
                                     res["smtp_5xx"]+=1
                                     with GLOBAL["stats_lock"]: GLOBAL["smtp_5xx"]+=1
                                     res["rejeitados"]+=1
-                                    with GLOBAL["stats_lock"]: GLOBAL["smtp_rejeitados"]+=1
                             time.sleep(DELAY_ENTRE_RCPT)
                         except Exception:
-                            res["erros"]+=1
-                            with GLOBAL["stats_lock"]: GLOBAL["smtp_erros"]+=1
-                            rcpt_erro_fatal=True; break
+                            res["erros"]+=1; rcpt_erro_fatal=True; break
+
                     if len(greylist_batch)>5:
                         prover_abort=True; rcpt_erro_fatal=True
+
                     if greylist_batch:
                         for em_gl in greylist_batch:
                             with GLOBAL["stats_lock"]:
@@ -1904,12 +1900,14 @@ def validar_para_provedor(task):
                                     GLOBAL["smtp_abandonados"]+=1
                                     GLOBAL["greylist_attempts_map"].pop((prov,em_gl),None)
                                 continue
-                            with GLOBAL["stats_lock"]: GLOBAL["greylist_attempts_map"][(prov,em_gl)]=new_tent
+                            with GLOBAL["stats_lock"]:
+                                GLOBAL["greylist_attempts_map"][(prov,em_gl)]=new_tent
                             adicionar_greylist(prov,[em_gl],tentativa=new_tent)
-                    if too_many:
+
+                    if too_many_detectado:
                         novo_lim,acao=adaptar_batch_size(prov,{"too_many_at":len(batch)})
                         rcpt_limit=novo_lim
-                    # Registar validos (aceites = RCPT 250/251/252)
+
                     if aceitos:
                         res["aceites"]+=len(aceitos); res["via_aracloud"]+=len(aceitos)
                         with GLOBAL["stats_lock"]:
@@ -1919,40 +1917,44 @@ def validar_para_provedor(task):
                             GLOBAL.get("retry_attempts_map",{}).pop((prov,em_a),None)
                             GLOBAL.get("greylist_attempts_map",{}).pop((prov,em_a),None)
                         talvez_salvar_checkpoint()
+
                     # RSET para cortar a transacao SEM DATA
                     try:
-                        sock.sendall(b"RSET\r\n"); recv_smtp(sock)
+                        sock.sendall(b"RSET\r\n")
+                        recv_smtp(sock,timeout=5)
                     except Exception: rcpt_erro_fatal=True
+
                     if rcpt_erro_fatal or prover_abort:
                         nao_processados=[b for b in batch if b not in set(aceitos)]
                         if nao_processados: fila.extendleft(reversed(nao_processados))
                         fechar_canal(sock); break
-                # QUIT e proxima conexao
+                
+                # Fim da conexao, QUIT
                 try:
-                    sock.sendall(b"QUIT\r\n"); recv_smtp(sock,timeout=3)
+                    sock.sendall(b"QUIT\r\n")
+                    recv_smtp(sock,timeout=3)
                 except Exception: pass
                 fechar_canal(sock)
+
     except Exception:
         debug_log("validar_para_provedor "+prov+": "+traceback.format_exc())
     finally:
         try: fh.close()
         except Exception: pass
+
     try:
-        concluido=bool(total_linhas>0 and linhas_consumidas>=total_linhas)
+        concluido=bool(total_linhas>0 and linhas_consumidas>=total_linhas and pendencias_provedor(prov)==0)
         res["concluido"]=concluido
         CHECKPOINT.atualizar_provedor_index(prov,linhas_consumidas,aceites_iniciais+res["aceites"],concluido=concluido,total_linhas=total_linhas)
     except Exception: pass
+
     agregado=agregar_por_provedor(prov,res)
     if res["concluido"]:
         with GLOBAL["stats_lock"]:
             GLOBAL["provedores_concluidos_set"].add(prov)
             GLOBAL["provs_concluidos"]=len(GLOBAL["provedores_concluidos_set"])
-    smtp_log_raw(wid,wip,prov,"=== FIM "+prov+": "+str(res['aceites'])+" validos / "+str(res['user_unknown'])+" unknowns ===")
     return res
 
-# ============================================================
-# WORKER LOOP
-# ============================================================
 def worker_loop_validacao(worker_ctx,mxs,senders):
     wid=worker_ctx.get("worker_id","---"); wip=worker_ctx.get("ip","---"); idx=worker_ctx.get("idx",0)
     todos=list(PROVEDORES_USAVEIS)
@@ -1961,8 +1963,7 @@ def worker_loop_validacao(worker_ctx,mxs,senders):
         return
     rot=idx%len(todos)
     providers_queue=deque(todos[rot:]+todos[:rot])
-    ciclos=0; consecutive_conn_fails=0
-    smtp_log_raw(wid,wip,"-","WORKER INICIADO (validacao RCPT-only)")
+    ciclos=0
     try:
         while providers_queue and not GLOBAL.get("emergency_stop"):
             if check_stop_file(): break
@@ -1980,35 +1981,26 @@ def worker_loop_validacao(worker_ctx,mxs,senders):
             try:
                 task=(prov,mxs[prov],senders,worker_ctx)
                 resultado=validar_para_provedor(task)
-                if resultado.get("tentados",0)>0: ciclos=0; consecutive_conn_fails=0
-                else:
-                    ciclos+=1
-                    if resultado.get("erros",0)>0 and resultado.get("tentados",0)==0:
-                        consecutive_conn_fails+=1
-                if consecutive_conn_fails>=3:
-                    with GLOBAL["vps_quarantine_lock"]:
-                        GLOBAL["vps_quarantine"][wip]={"motivo":"connect_failed_runtime","fails":consecutive_conn_fails}
-                    break
+                if resultado.get("tentados",0)>0: ciclos=0
+                else: ciclos+=1
                 if resultado.get("circuit_breaker"): continue
                 with GLOBAL["cooldown_lock"]:
                     if GLOBAL["provedor_cooldown"].get(prov,0)>time.time(): continue
                 if not resultado.get("concluido"): providers_queue.append(prov)
-            except Exception as e:
-                debug_log("worker_loop "+wid+" "+prov+": "+str(e)[:160]); ciclos+=1
+            except Exception: ciclos+=1
             finally: libertar_provedor(prov)
             if ciclos>len(todos)*2:
                 time.sleep(60); ciclos=0
             time.sleep(random.uniform(0.5,2.0))
     finally:
-        smtp_log_raw(wid,wip,"-","WORKER TERMINADO")
         with GLOBAL["workers_lock"]: GLOBAL["workers_ativos"]=max(0,GLOBAL.get("workers_ativos",0)-1)
 
 # ============================================================
-# [F2] FASE DE VALIDACAO MASSIVA - SEM BLOQUEIO DURO
+# [F5] FASE DE VALIDACAO MASSIVA - 5 WORKERS POR IP
 # ============================================================
 def fase_validacao_massiva(mxs,senders):
     global ARACLOUD_MGR_SINGLETON
-    definir_fase("FASE 6 - Validacao massiva RCPT-ONLY")
+    definir_fase("FASE 6 - Validacao massiva RCPT-ONLY (5 Workers/IP)")
     GLOBAL["_fase2c_provedores"]=sorted(mxs.keys())
     faltam=fases_faltantes_para_validacao()
     if faltam:
@@ -2016,47 +2008,61 @@ def fase_validacao_massiva(mxs,senders):
         marcar_fase("FASE6_VALIDACAO",False,"bloqueada por: "+", ".join(faltam)); return
     if not senders:
         marcar_fase("FASE6_VALIDACAO",False,"sem senders"); return
-    # [F2] PRE-FLIGHT: verificar ficheiros no disco
+        
     ficheiros_ok=0
     for prov in mxs.keys():
         path=os.path.join(DIR_EMAILS,prov+".txt")
         if os.path.exists(path) and os.path.getsize(path)>0: ficheiros_ok+=1
-    dizer("  [PRE-FLIGHT] Ficheiros: "+str(ficheiros_ok)+" OK, "+str(len(mxs)-ficheiros_ok)+" FALTAM")
     if ficheiros_ok==0:
         dizer("  NENHUM ficheiro. A forcar re-download...")
         baixar_todos_emails_paralelo(sorted(mxs.keys()))
         ficheiros_ok=sum(1 for p in mxs.keys() if os.path.exists(os.path.join(DIR_EMAILS,p+".txt")) and os.path.getsize(os.path.join(DIR_EMAILS,p+".txt"))>0)
-        dizer("  [PRE-FLIGHT APOS RE-DOWNLOAD] Ficheiros OK: "+str(ficheiros_ok))
     if ficheiros_ok==0:
         marcar_fase("FASE6_VALIDACAO",False,"0 ficheiros"); return
-    # [F2] Filtrar apenas provedores com ficheiro
+        
     mxs_validos={}
     for prov,mx_list in mxs.items():
         path=os.path.join(DIR_EMAILS,prov+".txt")
         if os.path.exists(path) and os.path.getsize(path)>0: mxs_validos[prov]=mx_list
     dizer("  Provedores com ficheiro: "+str(len(mxs_validos))+"/"+str(len(mxs)))
+    
     if not fase_ja_completa("FASE2C_DOWNLOAD") and mxs_validos:
         marcar_fase("FASE2C_DOWNLOAD",True,str(len(mxs_validos))+" ficheiros (fase6 self-heal)")
+
     aracloud_mgr=ARACLOUD_MGR_SINGLETON or AracloudManager()
     workers_config=aracloud_mgr.obter_lista_workers()
     if not workers_config:
         marcar_fase("FASE6_VALIDACAO",False,"0 IPs Aracloud"); return
-    dizer("  Workers: "+str(len(workers_config)))
+
+    # [F5] Duplicar workers para ter 5 por IP
+    expanded_workers = []
+    for wc in workers_config:
+        for i in range(5):
+            wc_copy = dict(wc)
+            wc_copy["worker_id"] = wc["worker_id"] + "_" + str(i+1)
+            wc_copy["sender_idx"] = random.randint(0, max(0, len(senders)-1))
+            expanded_workers.append(wc_copy)
+    workers_config = expanded_workers
+
+    dizer("  Workers activos: "+str(len(workers_config))+" ("+str(len(workers_config)//5)+" IPs x 5)")
     with GLOBAL["vps_quarantine_lock"]: n_quar=len(GLOBAL.get("vps_quarantine",{}))
     if n_quar>0: dizer("  VPS quarentena: "+str(n_quar))
+    
     GLOBAL["prov_total_validacao"]=len(mxs_validos)
     GLOBAL["workers"]=workers_config
     with GLOBAL["workers_lock"]: GLOBAL["workers_ativos"]=len(workers_config)
+    
     threads=[]
     for wc in workers_config:
         t=threading.Thread(target=worker_loop_validacao,args=(wc,mxs_validos,senders),daemon=True,name="val-w-"+wc.get("worker_id","w"))
         threads.append(t); t.start()
-        dizer("  Worker "+wc.get("worker_id")+" (IP "+wc.get("ip")+")")
+
     try:
         while any(t.is_alive() for t in threads) and not GLOBAL.get("emergency_stop"):
             time.sleep(5)
             if check_stop_file(): break
     except Exception: pass
+
     salvar_checkpoint_smtp()
     CHECKPOINT.salvar_config(GLOBAL["exec_id"],GLOBAL.get("ip_colab"),status="RUNNING")
     if not GLOBAL.get("emergency_stop"):
@@ -2090,9 +2096,6 @@ def salvar_logs_hf():
         GLOBAL["logs_uploaded"]=True
     except Exception: pass
 
-# ============================================================
-# MAIN
-# ============================================================
 def main():
     global LOG_FILE,SMTP_LOG,DEBUG_LOG,ARACLOUD_MGR_SINGLETON
     diagnostico_ambiente_hf()
@@ -2126,11 +2129,9 @@ def main():
             GLOBAL["aracloud_data_reset"]=aracloud_state.get("data_ultimo_reset")
             try:
                 _mgr=AracloudManager(); _cred=_mgr._carregar_credenciais_hf()
-                reconectados=0
                 with GLOBAL["aracloud_lock"]: aracloud_iter=list(GLOBAL["aracloud_contas"].items())
                 for _nome,_estado in aracloud_iter:
-                    _cd=_cred.get(_nome) or {}
-                    _pem=_cd.get("pem_path") or _estado.get("pem_path","")
+                    _cd=_cred.get(_nome) or {}; _pem=_cd.get("pem_path") or _estado.get("pem_path","")
                     if not _pem: continue
                     _norm=[]
                     for _it in _estado.get("ips_ativos",[]):
@@ -2156,12 +2157,10 @@ def main():
                                     smtp_ok=probe_smtp_outbound(pool)
                                     _estado["smtp_ok"]=smtp_ok; _estado["transport_pool"]=pool
                                     GLOBAL["aracloud_clients_ssh"][_ip]=_ssh_prim
-                                    if smtp_ok: reconectados+=1
-                                    else:
+                                    if not smtp_ok:
                                         with GLOBAL["vps_quarantine_lock"]:
                                             GLOBAL["vps_quarantine"][_ip]={"nome":_nome,"motivo":"porta 25 bloqueada"}
                             with GLOBAL["aracloud_lock"]: GLOBAL["aracloud_contas"][_nome]=_estado
-                dizer("[RECUPERACAO] "+str(reconectados)+" IPs reconectados")
                 ARACLOUD_MGR_SINGLETON=_mgr
             except Exception as e_rec: dizer("[RECUPERACAO] Erro: "+str(e_rec)[:120])
         rate_limits_cp=CHECKPOINT.obter_rate_limits()
@@ -2195,7 +2194,7 @@ def main():
     threading.Thread(target=upload_smtp_raw_periodico,daemon=True).start()
     time.sleep(1)
 
-    dizer("VERISCOPE VALIDATOR V1.3 RCPT-ONLY ["+execution_id+"]")
+    dizer("VERISCOPE VALIDATOR V1.4 RCPT-ONLY ["+execution_id+"]")
     dizer("MODO: EHLO->STARTTLS->EHLO->MAIL FROM->RCPT->RSET->QUIT | SEM DATA/DNS/deSEC/DKIM")
     dizer("CHECKPOINT: "+("RECUPERAR" if tem_checkpoint else "NOVO"))
 
@@ -2264,6 +2263,7 @@ def main():
         except Exception: pass
         try: salvar_logs_hf()
         except Exception: pass
+
         with GLOBAL["por_provedor_lock"]: por_prov=dict(GLOBAL.get("por_provedor",{}))
         val_tot=0; tent_tot=0; uk_tot=0
         for r in por_prov.values():
