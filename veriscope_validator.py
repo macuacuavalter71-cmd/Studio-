@@ -2,29 +2,22 @@
 """
 VERISCOPE VALIDATOR V4.0 - RCPT-ONLY USER_UNKNOWN DETECTOR
 ===========================================================
-CORREÇÕES CRÍTICAS V4.0:
-[FIX1] configurar_policy_routing_remoto: envia script Python + JSON via stdin (não só JSON)
-[FIX2] probe_smtp_bind_remoto: não descarta IP se Gmail rejeita MAIL FROM (teste SMTP básico)
-[FIX3] Logging completo: stdout/stderr real do setup e probe
-[FIX4] IPs registados mesmo sem policy routing (fallback para IP primário)
-[FIX5] Dashboard mostra IPs/Workers corretamente
+BASE: VERISCOPE V23.12 + código de teste (servidor-11-nebula)
+MODO: EHLO -> STARTTLS -> EHLO -> MAIL FROM -> RCPT TO -> RSET -> QUIT
+SEM DATA | SEM DNS | SEM deSEC | SEM DKIM | SEM templates
 
 ARQUITETURA:
-  10 servidores Aracloud x 10 IPs = 100 IPs
-  5 workers por IP = 500 workers paralelos
-  Policy routing configurado remotamente via SSH
+  N servidores Aracloud × 10 IPs = até 100+ IPs
+  5 workers por IP = até 500 workers paralelos
+  Policy routing configurado remotamente via SSH (script stdin + dados argv)
   Bind(src_ip) em cada conexão SMTP
-  SEM DATA | SEM DNS | SEM deSEC | SEM DKIM | SEM templates
 """
-import os
-import sys
-import ssl
-import time
-import socket
-import json
-import tempfile
-import base64
-import ipaddress
+import os, sys, ssl, time, socket, json, base64, ipaddress, shlex
+import subprocess, threading, resource, re, gc, csv, queue
+import concurrent.futures, traceback, glob, shutil, random
+from datetime import datetime, timezone
+from collections import defaultdict, deque
+from itertools import islice
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
@@ -36,8 +29,6 @@ os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["HF_HUB_ETAG_TIMEOUT"] = "60"
 os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "120"
 os.environ["PYTHONUNBUFFERED"] = "1"
-
-import subprocess
 
 def install_packages():
     for pkg, imp in {"requests": "requests", "dnspython": "dns",
@@ -57,22 +48,14 @@ for _lg in ["huggingface_hub", "datasets", "fsspec", "httpx", "pyarrow", "urllib
 import warnings
 warnings.filterwarnings("ignore")
 
-import threading, resource, re, gc, csv, hashlib
-import concurrent.futures, traceback, glob, shutil, random
-from datetime import datetime, timezone, timedelta
-from collections import defaultdict, deque
-from itertools import islice
-
 import requests, dns.resolver, psutil
 import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
-
 try:
     import socks
 except ImportError:
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pysocks"])
     import socks
-
 try:
     import paramiko
 except ImportError:
@@ -126,7 +109,6 @@ CHECKPOINT_TIME_INTERVAL = 3600
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
 SSH_CONNECT_TIMEOUT = 15
 SSH_EXEC_TIMEOUT = 60
-SSH_MAX_CONNS_PER_SERVER = 12
 
 GREYLIST_DELAY_1 = 120
 GREYLIST_DELAY_2 = 240
@@ -268,16 +250,16 @@ def resolver_hostname_para_ip(hostname):
 
 def diagnostico_ambiente_hf():
     print("\n" + "=" * 80, flush=True)
-    print("🔍 DIAGNÓSTICO HF", flush=True)
+    print("DIAGNOSTICO HF", flush=True)
     print("=" * 80 + "\n", flush=True)
     t = os.environ.get("HF_TOKEN", "")
-    print("[ENV] HF_TOKEN: " + ("SIM" if t else "NÃO"), flush=True)
+    print("[ENV] HF_TOKEN: " + ("SIM" if t else "NAO"), flush=True)
     try:
         api = HfApi(token=t if t else None)
         info = api.whoami()
-        print("[HF] ✅ whoami OK: " + str(info.get('name')), flush=True)
+        print("[HF] whoami OK: " + str(info.get('name')), flush=True)
     except Exception as e:
-        print("[HF] ❌ whoami FALHOU: " + str(e), flush=True)
+        print("[HF] whoami FALHOU: " + str(e), flush=True)
     print("=" * 80 + "\n", flush=True)
 
 
@@ -321,11 +303,7 @@ class CheckpointManager:
                     with open(path, "r", encoding="utf-8") as f:
                         dados = json.load(f)
                     if isinstance(dados, dict):
-                        if nome == "config":
-                            for k, v in self.states[nome].items():
-                                if k not in dados:
-                                    dados[k] = v
-                        if nome in ("smtp", "aracloud", "rate_limits", "ips"):
+                        if nome in ("smtp", "aracloud", "rate_limits", "config", "ips"):
                             base = self.states[nome]
                             for k, v in dados.items():
                                 base[k] = v
@@ -571,7 +549,7 @@ def excepthook_cru(et, ev, etb):
     if LOG_FILE:
         try:
             with open(LOG_FILE, "a", encoding="utf-8") as f:
-                f.write("\n=== ERRO NÃO TRATADO ===\n")
+                f.write("\n=== ERRO NAO TRATADO ===\n")
                 traceback.print_exception(et, ev, etb, file=f)
         except Exception:
             pass
@@ -778,35 +756,27 @@ def render_dashboard_text():
         wa = GLOBAL.get("workers_ativos", 0)
     ips_tot = len(GLOBAL.get("aracloud_ips_ativos", []))
     print(CLEAR_SCREEN, end="", flush=True)
-    print("╔" + "═" * 76 + "╗", flush=True)
-    print("║  🚀 VERISCOPE VALIDATOR V4.0 | " + modo + " | {:02d}:{:02d}:{:02d} | {} ║".format(h, m, s, ds), flush=True)
-    print("║  STATUS: " + str(GLOBAL.get("status", "UNKNOWN")).ljust(66) + " ║", flush=True)
-    print("║  FASE: " + str(GLOBAL.get("fase_atual", "?"))[:66].ljust(66) + " ║", flush=True)
-    print("╠" + "═" * 76 + "╣", flush=True)
-    print("║  🌐 IP: {:<15} 📧 Emails: {:<18,} MXs: {:<10} ║".format(
+    print("+" + "=" * 76 + "+", flush=True)
+    print("| VERISCOPE VALIDATOR V4.0 | " + modo + " | {:02d}:{:02d}:{:02d} | {}".format(h, m, s, ds), flush=True)
+    print("| STATUS: " + str(GLOBAL.get("status", "UNKNOWN")), flush=True)
+    print("| FASE: " + str(GLOBAL.get("fase_atual", "?"))[:70], flush=True)
+    print("+" + "-" * 76 + "+", flush=True)
+    print("| IP: {} | Emails: {:,} | MXs: {}".format(
         str(GLOBAL.get('ip_colab') or "---"), GLOBAL.get('emails_read', 0),
         GLOBAL.get('mx_found', 0)), flush=True)
-    print("║  ☁️ IPs: {:<5} 👷 Workers: {:<5} 🏆 Provs: {:<12} ⚡ {:.0f}/s ║".format(
-        ips_tot, wa, str(pc) + "/" + str(pt), rate), flush=True)
-    print("╠" + "═" * 76 + "╣", flush=True)
-    print("║  📤 RCPT: {:<12,} ✅ Válidos: {:<10,} 👻 UK: {:<10,} ({:.1f}%)  ║".format(tent, val, uk, taxa), flush=True)
-    print("║  👻 Blacklist: {:<10,} 🔄 Retry: {:<8,} 🚫 Aband: {:<8,}          ║".format(ukc, ret, ab), flush=True)
-    print("║  4xx: {:<8,} 5xx: {:<8,} Err: {:<8,} Con: {:<8,}                ║".format(s4, s5, err, con), flush=True)
-    print("╠" + "═" * 76 + "╣", flush=True)
-    logs = list(GLOBAL.get("log_buffer", []))[-4:]
-    for log in logs:
-        l = log[:74] if len(log) <= 74 else log[:72] + ".."
-        print("║  " + l.ljust(74) + " ║", flush=True)
-    for _ in range(4 - len(logs)):
-        print("║  " + " " * 74 + " ║", flush=True)
-    print("╟" + "─" * 76 + "╢", flush=True)
-    respostas = list(GLOBAL.get("smtp_respostas_provedores", []))[-4:]
-    for resp in respostas:
-        r = resp[:74] if len(resp) <= 74 else resp[:72] + ".."
-        print("║  " + r.ljust(74) + " ║", flush=True)
-    for _ in range(4 - len(respostas)):
-        print("║  " + " " * 74 + " ║", flush=True)
-    print("╚" + "═" * 76 + "╝", flush=True)
+    print("| IPs: {} | Workers: {} | Provs: {}/{} | {:.0f} RCPT/s".format(
+        ips_tot, wa, pc, pt, rate), flush=True)
+    print("+" + "-" * 76 + "+", flush=True)
+    print("| RCPT: {:,} | Validos: {:,} | UNKNOWN: {:,} ({:.1f}%)".format(tent, val, uk, taxa), flush=True)
+    print("| Blacklist: {:,} | Retry: {:,} | Aband: {:,}".format(ukc, ret, ab), flush=True)
+    print("| 4xx: {:,} | 5xx: {:,} | Err: {:,} | Con: {:,}".format(s4, s5, err, con), flush=True)
+    print("+" + "-" * 76 + "+", flush=True)
+    for log in list(GLOBAL.get("log_buffer", []))[-4:]:
+        print("| " + log[:75], flush=True)
+    print("+" + "-" * 76 + "+", flush=True)
+    for resp in list(GLOBAL.get("smtp_respostas_provedores", []))[-4:]:
+        print("| " + resp[:75], flush=True)
+    print("+" + "=" * 76 + "+", flush=True)
 
 
 def monitor_live():
@@ -1056,7 +1026,7 @@ def resolver_mxs_paralelo(provedores):
                 out[prov] = mxs
     with GLOBAL["stats_lock"]:
         GLOBAL["mx_found"] += len(out)
-    dizer("MX válido: " + str(len(out)))
+    dizer("MX valido: " + str(len(out)))
     marcar_fase("FASE2B_MX", len(out) > 0, str(len(out)) + "/" + str(len(provedores)))
     return out
 
@@ -1120,7 +1090,7 @@ def baixar_snapshot_repo():
 
 
 def baixar_todos_emails_paralelo(provedores):
-    definir_fase("FASE 2C - Download + extracção de emails")
+    definir_fase("FASE 2C - Download + extraccao de emails")
     os.makedirs(DIR_EMAILS, exist_ok=True)
     GLOBAL["_fase2c_provedores"] = list(provedores)
     ja_no_disco = []
@@ -1129,7 +1099,7 @@ def baixar_todos_emails_paralelo(provedores):
         if os.path.exists(pp) and os.path.getsize(pp) > 0:
             ja_no_disco.append(p)
     if ja_no_disco:
-        dizer("  Já no disco: " + str(len(ja_no_disco)))
+        dizer("  Ja no disco: " + str(len(ja_no_disco)))
     todos = listar_ficheiros_repo()
     por_prov = defaultdict(list)
     for f in todos:
@@ -1182,7 +1152,7 @@ def baixar_todos_emails_paralelo(provedores):
             if GLOBAL.get("emergency_stop"):
                 break
     fok, dok = validar_fase2c_no_disco(provedores)
-    dizer("  Emails extraídos: " + "{:,}".format(GLOBAL['emails_read']))
+    dizer("  Emails extraidos: " + "{:,}".format(GLOBAL['emails_read']))
     marcar_fase("FASE2C_DOWNLOAD", dok, str(fok) + "/" + str(len(provedores)) + " ficheiros")
 
 
@@ -1301,7 +1271,6 @@ def baixar_unknowns_acumulado():
     definir_fase("FASE 2D - Blacklist USER_UNKNOWN (dedup)")
     unknowns = set()
 
-    # 1. Disco local
     if os.path.exists(UNKNOWN_FILE_LOCAL):
         try:
             with open(UNKNOWN_FILE_LOCAL, "r", encoding="utf-8", errors="ignore") as f:
@@ -1312,7 +1281,6 @@ def baixar_unknowns_acumulado():
         except Exception:
             pass
 
-    # 2. blacklists/user_unknowns_acumulado.csv
     try:
         local = download_hf_com_retry(HF_LOGS_REPO,
                                       "blacklists/user_unknowns_acumulado.csv", "dataset")
@@ -1323,9 +1291,8 @@ def baixar_unknowns_acumulado():
                         unknowns.add(row["email"].lower().strip())
             dizer("  blacklists/ acumulado: " + "{:,}".format(len(unknowns)))
     except Exception as e:
-        dizer("  (1ª execução normal: " + str(e)[:80] + ")")
+        dizer("  (1a execucao normal: " + str(e)[:80] + ")")
 
-    # 3. TODOS os results/user_unknowns*.csv
     try:
         api = HfApi(token=HF_TOKEN)
         todos = list(api.list_repo_files(HF_LOGS_REPO, repo_type="dataset"))
@@ -1348,7 +1315,6 @@ def baixar_unknowns_acumulado():
     except Exception as e:
         dizer("  ERRO ao listar results/: " + str(e)[:100])
 
-    # 4. TODOS os blacklists/user_unknowns*.csv
     try:
         bl_files = [f for f in todos
                     if f.startswith("blacklists/") and "user_unknowns" in f
@@ -1370,9 +1336,8 @@ def baixar_unknowns_acumulado():
 
     with GLOBAL["user_unknowns_lock"]:
         GLOBAL["user_unknowns"].update(unknowns)
-    dizer("  🎯 Blacklist total deduplicada: " + "{:,}".format(len(GLOBAL["user_unknowns"])))
+    dizer("  Blacklist total deduplicada: " + "{:,}".format(len(GLOBAL["user_unknowns"])))
 
-    # Guardar localmente
     try:
         os.makedirs(os.path.dirname(UNKNOWN_FILE_LOCAL) or ".", exist_ok=True)
         with open(UNKNOWN_FILE_LOCAL, "w", encoding="utf-8", newline="") as f:
@@ -1429,251 +1394,152 @@ def upload_unknowns_hf():
 
 
 # ============================================================
-# SSH EXEC POOL (múltiplas conexões por servidor)
+# SSH EXEC (script via stdin, dados via argv) - V4.0 CORRIGIDO
 # ============================================================
-class SSHExecPool:
-    def __init__(self, hostname, username, key_filename, max_conns=SSH_MAX_CONNS_PER_SERVER):
-        self.hostname = hostname
-        self.username = username
-        self.key_filename = key_filename
-        self.max_conns = max_conns
-        self.pool = deque()
-        self.lock = threading.Lock()
-        self.created = 0
-
-    def _create(self):
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(self.hostname, username=self.username,
-                       key_filename=self.key_filename,
-                       timeout=SSH_CONNECT_TIMEOUT,
-                       allow_agent=False, look_for_keys=False)
-        transport = client.get_transport()
-        if transport:
-            transport.set_keepalive(15)
-        return client
-
-    def acquire(self, timeout=30):
-        with self.lock:
-            if self.pool:
-                client = self.pool.popleft()
-                if client.get_transport() and client.get_transport().is_active():
-                    return client
-                # Conexão morta, criar nova
-                try:
-                    client.close()
-                except Exception:
-                    pass
-                self.created -= 1
-            if self.created < self.max_conns:
-                self.created += 1
-                return self._create()
-        # Pool cheio, esperar
-        time.sleep(0.5)
-        return self.acquire(timeout)
-
-    def release(self, client):
-        try:
-            if client.get_transport() and client.get_transport().is_active():
-                with self.lock:
-                    self.pool.append(client)
-            else:
-                with self.lock:
-                    self.created = max(0, self.created - 1)
-                try:
-                    client.close()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    def exec_python(self, script, timeout=60, use_sudo=False):
-        """Executa script Python via stdin. Retorna (stdout, stderr)."""
-        client = self.acquire()
-        try:
-            cmd = "sudo -n python3 -" if use_sudo else "python3 -"
-            stdin, stdout, stderr = client.exec_command(cmd, timeout=timeout)
-            stdin.write(script)
-            stdin.channel.shutdown_write()
-            out = stdout.read().decode(errors='replace').strip()
-            err = stderr.read().decode(errors='replace').strip()
-            return out, err
-        finally:
-            self.release(client)
-
-
-# ============================================================
-# [FIX1] POLICY ROUTING REMOTO - CORRIGIDO
-# ============================================================
-def configurar_policy_routing_remoto(ssh_pool, ips):
+def ssh_exec_python(ssh_client, script, argv_args=None, timeout=60, use_sudo=False):
     """
-    Configura policy routing no servidor remoto para todos os IPs.
-    
-    [FIX1] CRÍTICO: Envia script Python + JSON via stdin (não apenas JSON)
-    O comando remoto é `sudo -n python3 -` que espera código Python no stdin.
-    Antes enviava só JSON (nics_json), o que causava SyntaxError.
-    Agora envia o script Python completo com nics_json embebido.
+    Executa script Python remotamente via SSH.
+    - O script Python vai via STDIN (python3 -)
+    - Os argumentos vão via ARGV (sys.argv[1], sys.argv[2], ...)
+    Retorna (stdout, stderr, returncode)
     """
-    if not ips:
-        return False
-    
-    # Preparar dados dos NICs
-    nics_data = [{"ip": ip} for ip in ips]
-    nics_json = json.dumps(nics_data)
-    
-    # Script Python completo com nics_json embebido
-    setup_script = f'''
-import sys
-import json
-import subprocess as sp
-
-def sh(c):
-    r = sp.run(c, shell=True, stdout=sp.PIPE, stderr=sp.STDOUT, universal_newlines=True)
-    return r.returncode, r.stdout.strip()
-
-# Dados dos NICs (embebidos no script)
-nics_json = '{nics_json}'
-
-try:
-    nics = json.loads(nics_json)
-except Exception as e:
-    print("ERRO_JSON:" + str(e))
-    sys.exit(1)
-
-# Descobrir interfaces por MAC
-links = {{}}
-rc, out = sh('ip -o link')
-for line in out.splitlines():
-    parts = line.split()
-    if 'link/ether' in parts:
-        idx = parts.index('link/ether')
-        mac = parts[idx + 1].lower()
-        dev = parts[1].rstrip(':').split('@')[0]
-        links[mac] = dev
-
-# Descobrir IPs e CIDRs por interface
-ips_info = {{}}
-rc, out = sh('ip -o -4 addr')
-for line in out.splitlines():
-    parts = line.split()
-    for i, p in enumerate(parts):
-        if p == 'inet' and i + 1 < len(parts):
-            cidr = parts[i + 1]
-            ip_only = cidr.split('/')[0]
-            dev = parts[1].rstrip(':').split('@')[0]
-            ips_info[ip_only] = {{"dev": dev, "cidr": cidr}}
-
-# Descobrir gateway padrão
-rc, rt = sh('ip route')
-gw_default = None
-for line in rt.splitlines():
-    if line.startswith('default'):
-        parts = line.split()
-        if 'via' in parts:
-            gw_default = parts[parts.index('via') + 1]
-            break
-
-# Configurar sysctl para evitar drops
-for k in ('all', 'default'):
-    sh('sysctl -qw net.ipv4.conf.%s.rp_filter=2' % k)
-    sh('sysctl -qw net.ipv4.conf.%s.arp_ignore=1' % k)
-    sh('sysctl -qw net.ipv4.conf.%s.arp_announce=2' % k)
-
-ok_count = 0
-for i, n in enumerate(nics):
-    ip = n['ip']
-    if ip not in ips_info:
-        print("AVISO: IP %s não encontrado nas interfaces" % ip)
-        continue
-    dev = ips_info[ip]['dev']
-    cidr = ips_info[ip]['cidr']
-    
-    # Configurar interface
-    sh('sysctl -qw net.ipv4.conf.%s.rp_filter=2' % dev)
-    sh('ip link set %s up' % dev)
-    
-    # Configurar routing se há gateway
-    if gw_default:
-        t = 100 + i
-        sh('ip route replace %s dev %s src %s table %d' % (cidr, dev, ip, t))
-        sh('ip route replace default via %s dev %s table %d' % (gw_default, dev, t))
-        while sh('ip rule del from %s/32 table %d' % (ip, t))[0] == 0:
-            pass
-        sh('ip rule add from %s/32 table %d priority %d' % (ip, t, 1000 + i))
-        print("OK %s tabela %d" % (ip, t))
-        ok_count += 1
+    if argv_args:
+        quoted_args = " ".join(shlex.quote(str(a)) for a in argv_args)
+        cmd = "python3 - " + quoted_args
     else:
-        print("AVISO: %s sem gateway" % ip)
-
-print("OK:" + str(ok_count))
-'''
-    
+        cmd = "python3 -"
+    if use_sudo:
+        cmd = "sudo -n " + cmd
     try:
-        out, err = ssh_pool.exec_python(setup_script, timeout=30, use_sudo=True)
-        debug_log("Policy routing out: " + str(out)[:200] + " | err: " + str(err)[:200])
-        # Verificar se houve sucesso (OK: no output)
-        if "OK:" in out:
-            return True
-        else:
-            dizer("  ⚠️ Policy routing falhou: " + out[:100])
-            return False
+        stdin, stdout, stderr = ssh_client.exec_command(cmd, timeout=timeout)
+        stdin.write(script)
+        stdin.channel.shutdown_write()
+        out = stdout.read().decode(errors='replace')
+        err = stderr.read().decode(errors='replace')
+        rc = stdout.channel.recv_exit_status()
+        return out, err, rc
     except Exception as e:
-        debug_log("configurar_policy_routing_remoto erro: " + str(e))
-        dizer("  ⚠️ Policy routing exceção: " + str(e)[:100])
+        return "", str(e), -1
+
+
+# ============================================================
+# POLICY ROUTING REMOTO - V4.0 (script stdin + dados argv)
+# ============================================================
+POLICY_ROUTING_SCRIPT = r"""
+import sys,json,subprocess as sp
+nics=json.loads(sys.argv[1])
+def sh(c):
+    r=sp.run(c,shell=True,stdout=sp.PIPE,stderr=sp.STDOUT,universal_newlines=True)
+    return r.returncode,r.stdout.strip()
+links={}
+for l in sh('ip -o link')[1].splitlines():
+    p=l.split()
+    if 'link/ether' in p:
+        links[p[p.index('link/ether')+1].lower()]=p[1].rstrip(':').split('@')[0]
+for k in ('all','default'):
+    sh('sysctl -qw net.ipv4.conf.%s.rp_filter=2'%k)
+    sh('sysctl -qw net.ipv4.conf.%s.arp_ignore=1'%k)
+    sh('sysctl -qw net.ipv4.conf.%s.arp_announce=2'%k)
+for i,n in enumerate(nics):
+    dev=links.get(n.get('mac'))
+    if not dev:
+        print('AVISO sem interface para',n['ip']); continue
+    sh('ip link set %s up'%dev)
+    sh('sysctl -qw net.ipv4.conf.%s.rp_filter=2'%dev)
+    have=sh('ip -4 -o addr show dev %s'%dev)[1]
+    if n['ip']+'/' not in have:
+        if n.get('cidr'):
+            rc,out=sh('ip addr add %s/%s dev %s'%(n['ip'],n['cidr'].split('/')[1],dev))
+            print('addr add',n['ip'],dev,'->',rc,out)
+        else:
+            print('AVISO',n['ip'],'sem IP e sem cidr'); continue
+    if n.get('gw') and n.get('cidr'):
+        t=100+i
+        sh('ip route replace %s dev %s src %s table %d'%(n['cidr'],dev,n['ip'],t))
+        sh('ip route replace default via %s dev %s table %d'%(n['gw'],dev,t))
+        while sh('ip rule del from %s/32 table %d'%(n['ip'],t))[0]==0: pass
+        sh('ip rule add from %s/32 table %d priority %d'%(n['ip'],t,1000+i))
+        print('OK',dev,n['ip'],'tabela',t)
+    else:
+        print('AVISO',n['ip'],'sem gateway')
+"""
+
+
+def configurar_policy_routing_remoto(ssh_client, nics_enriched):
+    """Configura policy routing no servidor remoto para todos os IPs."""
+    if not nics_enriched:
         return False
+    nics_json = json.dumps(nics_enriched)
+    out, err, rc = ssh_exec_python(
+        ssh_client, POLICY_ROUTING_SCRIPT,
+        argv_args=[nics_json], timeout=30, use_sudo=True
+    )
+    debug_log("Policy routing out: " + out[:300] + " | err: " + err[:200] + " | rc: " + str(rc))
+    ok_count = out.count("OK ")
+    return ok_count > 0
 
 
 # ============================================================
-# [FIX2] SMTP PROBE REMOTO - MELHORADO
+# SMTP PROBE REMOTO - V4.0 (script stdin + dados argv)
 # ============================================================
-def probe_smtp_bind_remoto(ssh_pool, src_ip, timeout=15):
-    """
-    Verifica se um IP específico consegue fazer SMTP usando bind().
-    
-    [FIX2] CRÍTICO: Não descarta IP só porque Gmail rejeita MAIL FROM.
-    Testa apenas:
-    1. Conexão TCP ao Gmail:25
-    2. Receber banner 220
-    3. Enviar EHLO e receber 250
-    
-    Não testa MAIL FROM (que pode falhar por reputação/PTR).
-    """
-    script = '''
-import socket
-import ssl
-import sys
-
+SMTP_PROBE_SCRIPT = r"""
+import sys,json,socket,ssl
+src_ip=sys.argv[1]
+timeout=int(sys.argv[2]) if len(sys.argv)>2 else 15
 try:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(15)
-    s.bind(("''' + src_ip + '''", 0))
-    s.connect(("gmail-smtp-in.l.google.com", 25))
-    
-    # Receber banner
-    b = s.recv(1024).decode(errors='ignore')
+    s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.bind((src_ip,0))
+    s.connect(('gmail-smtp-in.l.google.com',25))
+    b=s.recv(1024).decode(errors='ignore')
     if not b.startswith('220'):
-        print('NO_BANNER')
-        sys.exit(0)
-    
-    # Enviar EHLO
-    s.sendall(b'EHLO mx.validator.net\\r\\n')
-    r = s.recv(4096).decode(errors='ignore')
-    if not r.startswith('250'):
-        print('EHLO_FAIL')
-        sys.exit(0)
-    
-    # Sucesso: banner 220 + EHLO 250
-    print('OK')
-    s.sendall(b'QUIT\\r\\n')
+        print('NO_BANNER'); sys.exit(0)
+    s.sendall(b'EHLO mx.validator.net\r\n')
+    r=s.recv(4096).decode(errors='ignore')
+    if 'STARTTLS' in r.upper():
+        s.sendall(b'STARTTLS\r\n')
+        t=s.recv(1024).decode(errors='ignore')
+        if t.startswith('220'):
+            ctx=ssl.create_default_context()
+            ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE
+            s=ctx.wrap_socket(s,server_hostname='gmail-smtp-in.l.google.com')
+            s.sendall(b'EHLO mx.validator.net\r\n')
+            s.recv(4096)
+    s.sendall(b'MAIL FROM:<test@validator.net>\r\n')
+    m=s.recv(1024).decode(errors='ignore')
+    print(m[:80])
+    try: s.sendall(b'RSET\r\n'); s.recv(1024)
+    except: pass
+    try: s.sendall(b'QUIT\r\n')
+    except: pass
     s.close()
 except Exception as e:
-    print('ERRO:' + str(e)[:80])
-'''
-    try:
-        out, err = ssh_pool.exec_python(script, timeout=timeout + 5)
-        return "OK" in out
-    except Exception:
+    print('ERRO:'+str(e)[:120])
+"""
+
+
+def probe_smtp_bind_remoto(ssh_client, src_ip, timeout=15):
+    """Verifica se um IP específico consegue fazer SMTP usando bind()."""
+    out, err, rc = ssh_exec_python(
+        ssh_client, SMTP_PROBE_SCRIPT,
+        argv_args=[src_ip, str(timeout)], timeout=timeout + 5
+    )
+    debug_log("Probe " + src_ip + " out: " + out.strip()[:80] + " err: " + err.strip()[:80])
+    # Aceitar como OK se: 250 OK, ou MAIL FROM aceite, ou qualquer 2xx/5xx (porta 25 aberta)
+    out_stripped = out.strip()
+    if "ERRO:" in out_stripped:
         return False
+    if "NO_BANNER" in out_stripped:
+        return False
+    if out_stripped.startswith("250") or out_stripped.startswith("220"):
+        return True
+    # MAIL FROM pode ser rejeitado por reputação mas a porta 25 está aberta
+    if "550" in out_stripped and "Forward-confirmed" in out_stripped:
+        return True  # Porta 25 funciona, só o MAIL FROM foi rejeitado por PTR
+    # Qualquer resposta que não seja erro de conexão = porta 25 aberta
+    if out_stripped and not out_stripped.startswith("ERRO"):
+        return True
+    return False
 
 
 # ============================================================
@@ -1717,6 +1583,7 @@ class AracloudManager:
         self.auth_url = ARACLOUD_AUTH_URL
         self.tokens = {}
         self.compute_urls = {}
+        self.network_urls = {}
 
     def _carregar_credenciais_hf(self):
         os.makedirs(DIR_ARACLOUD, exist_ok=True)
@@ -1740,14 +1607,16 @@ class AracloudManager:
                         fcontas = cand
                         break
                 local_cred = hf_hub_download(repo_id=HF_ARACLOUD_REPO, filename=fcred,
-                                             repo_type="dataset", token=HF_TOKEN, force_download=True)
+                                             repo_type="dataset", token=HF_TOKEN,
+                                             force_download=True)
                 with open(local_cred, "r", encoding="utf-8") as f:
                     dados = json.load(f)
                 if "api" not in dados:
                     dados["api"] = {}
                 if fcontas:
                     local_contas = hf_hub_download(repo_id=HF_ARACLOUD_REPO, filename=fcontas,
-                                                   repo_type="dataset", token=HF_TOKEN, force_download=True)
+                                                   repo_type="dataset", token=HF_TOKEN,
+                                                   force_download=True)
                     with open(local_contas, "r", encoding="utf-8") as f:
                         cd = json.load(f)
                     for k in ("domain_id", "project_id", "identity_url"):
@@ -1756,7 +1625,8 @@ class AracloudManager:
                 pem_path = ""
                 if fpem in fs:
                     pem_path = hf_hub_download(repo_id=HF_ARACLOUD_REPO, filename=fpem,
-                                               repo_type="dataset", token=HF_TOKEN, force_download=True)
+                                               repo_type="dataset", token=HF_TOKEN,
+                                               force_download=True)
                     try:
                         os.chmod(pem_path, 0o600)
                     except Exception:
@@ -1780,6 +1650,7 @@ class AracloudManager:
                                           "password": password}}}
         try:
             token = None
+            catalog = []
             if project_id:
                 r = requests.post(auth_url + "/auth/tokens",
                                   json={"auth": {"identity": identity,
@@ -1787,6 +1658,10 @@ class AracloudManager:
                                   timeout=30, verify=False)
                 if r.status_code in (200, 201):
                     token = r.headers.get("X-Subject-Token")
+                    try:
+                        catalog = r.json().get("token", {}).get("catalog", [])
+                    except Exception:
+                        pass
             if not token:
                 r1 = requests.post(auth_url + "/auth/tokens",
                                    json={"auth": {"identity": identity}},
@@ -1812,18 +1687,23 @@ class AracloudManager:
                 if r2.status_code not in (200, 201):
                     return None
                 token = r2.headers.get("X-Subject-Token")
-            if token:
-                self.tokens[nome] = token
                 try:
                     catalog = r2.json().get("token", {}).get("catalog", [])
-                    for service in catalog:
-                        if service.get("type") == "compute":
-                            for ep in service.get("endpoints", []):
-                                if ep.get("interface") == "public":
-                                    self.compute_urls[nome] = ep.get("url", "").rstrip("/")
-                                    break
                 except Exception:
                     pass
+            if token:
+                self.tokens[nome] = token
+                for service in catalog:
+                    if service.get("type") == "compute":
+                        for ep in service.get("endpoints", []):
+                            if ep.get("interface") == "public":
+                                self.compute_urls[nome] = ep.get("url", "").rstrip("/")
+                                break
+                    if service.get("type") == "network":
+                        for ep in service.get("endpoints", []):
+                            if ep.get("interface") == "public":
+                                self.network_urls[nome] = ep.get("url", "").rstrip("/")
+                                break
                 return token
         except Exception:
             pass
@@ -1849,23 +1729,6 @@ class AracloudManager:
             pass
         return None
 
-    def _ips_publicos_servidor(self, nome, server_id):
-        token = self.tokens.get(nome)
-        cu = self.compute_urls.get(nome)
-        if not token or not cu:
-            return []
-        try:
-            r = requests.get(cu + "/servers/" + str(server_id),
-                             headers={"X-Auth-Token": token}, timeout=30, verify=False)
-            if r.status_code == 200:
-                sv = r.json().get("server", {})
-                ips = [a["addr"] for lst in (sv.get("addresses") or {}).values()
-                       for a in lst if a.get("version") == 4]
-                return [i for i in ips if ip_publico_valido(i)]
-        except Exception:
-            pass
-        return []
-
     def _abrir_ssh(self, nome, ip, pem_path):
         if paramiko is None or not pem_path or not os.path.exists(pem_path):
             return None, None
@@ -1875,15 +1738,56 @@ class AracloudManager:
                 client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
                 try:
                     client.connect(hostname=ip, username=usuario, key_filename=pem_path,
-                                   timeout=SSH_CONNECT_TIMEOUT, allow_agent=False, look_for_keys=False)
+                                   timeout=SSH_CONNECT_TIMEOUT, allow_agent=False,
+                                   look_for_keys=False)
                 except Exception:
                     pkey = paramiko.RSAKey.from_private_key_file(pem_path)
                     client.connect(hostname=ip, username=usuario, pkey=pkey,
-                                   timeout=SSH_CONNECT_TIMEOUT, allow_agent=False, look_for_keys=False)
+                                   timeout=SSH_CONNECT_TIMEOUT, allow_agent=False,
+                                   look_for_keys=False)
                 return client, usuario
             except Exception:
                 pass
         return None, None
+
+    def _enriquecer_nics_via_neutron(self, nome, server_id, nics_basic):
+        """Obtém CIDR, gateway e MAC de cada IP via API Neutron."""
+        token = self.tokens.get(nome)
+        nu = self.network_urls.get(nome)
+        if not token or not nu:
+            return nics_basic
+        base = nu.rstrip('/')
+        if not base.endswith('/v2.0'):
+            base += '/v2.0'
+        try:
+            ports_r = requests.get(base + '/ports',
+                                   params={'device_id': server_id},
+                                   headers={"X-Auth-Token": token},
+                                   timeout=20)
+            if ports_r.status_code != 200:
+                return nics_basic
+            ports = ports_r.json().get("ports", [])
+            subs = {}
+            for p in ports:
+                for fx in p.get('fixed_ips', []):
+                    sid = fx.get('subnet_id')
+                    if sid and sid not in subs:
+                        sr = requests.get(base + '/subnets/' + sid,
+                                          headers={"X-Auth-Token": token}, timeout=20)
+                        if sr.status_code == 200:
+                            subs[sid] = sr.json().get('subnet', {})
+            for n in nics_basic:
+                for p in ports:
+                    for fx in p.get('fixed_ips', []):
+                        if fx.get('ip_address') == n['ip']:
+                            n['mac'] = p.get('mac_address', '').lower()
+                            sid = fx.get('subnet_id')
+                            if sid and sid in subs:
+                                n['cidr'] = subs[sid].get('cidr')
+                                n['gw'] = subs[sid].get('gateway_ip')
+        except Exception as e:
+            debug_log("_enriquecer_nics_via_neutron: " + str(e)[:150])
+        return nics_basic
 
     def inicializar(self):
         hoje = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1916,9 +1820,11 @@ class AracloudManager:
 
         with GLOBAL["aracloud_lock"]:
             GLOBAL["servidores_info"] = servidores_info
+
+        # Salvar IPs no checkpoint (sem ssh_client que não é serializável)
         CHECKPOINT.salvar_ips_servidores(
             {n: {"pem": v.get("pem", ""), "primario": v.get("primario", ""),
-                 "ips": v.get("ips", [])}
+                 "ips": v.get("ips", []), "server_id": v.get("server_id", "")}
              for n, v in servidores_info.items()})
 
         with GLOBAL_IP_REG_LOCK:
@@ -1943,210 +1849,178 @@ class AracloudManager:
 
         token = self._autenticar(nome, cred)
         if not token:
+            dizer("  " + nome + ": auth falhou")
             return None
         sv = self._listar_servidor(nome, cred)
         if not sv:
+            dizer("  " + nome + ": servidor nao encontrado")
             return None
         sv_id = sv.get("id")
 
+        # Descobrir IPs
         ips_publicos = []
         if ips_cache and ips_cache.get("ips"):
             ips_publicos = ips_cache["ips"]
             dizer("  " + nome + ": cache de " + str(len(ips_publicos)) + " IPs")
         else:
-            ips_publicos = self._ips_publicos_servidor(nome, sv_id)
+            for rede, lista in sv.get("addresses", {}).items():
+                for a in lista:
+                    if a.get("version") == 4 and ip_publico_valido(a.get("addr")):
+                        ips_publicos.append({
+                            "ip": a["addr"],
+                            "mac": a.get("OS-EXT-IPS-MAC:mac_addr", "").lower()
+                        })
             dizer("  " + nome + ": " + str(len(ips_publicos)) + " IPs descobertos")
 
         if not ips_publicos:
             return None
 
+        # Enriquecer com CIDR/gateway via Neutron
+        ips_publicos = self._enriquecer_nics_via_neutron(nome, sv_id, ips_publicos)
+
         # Abrir SSH no primeiro IP funcional
         primary_ip = None
         usuario = None
-        for ipb in ips_publicos:
+        ssh_prim = None
+        for nic in ips_publicos:
+            ipb = nic["ip"]
             cli, usr = self._abrir_ssh(nome, ipb, pem)
             if cli is not None:
                 primary_ip = ipb
                 usuario = usr
-                cli.close()
+                ssh_prim = cli
                 break
 
         if not primary_ip:
             dizer("  AVISO: " + nome + " sem SSH")
             return None
 
-        # Criar pool de conexões SSH
-        ssh_pool = SSHExecPool(primary_ip, usuario, pem, max_conns=SSH_MAX_CONNS_PER_SERVER)
-
-        # [FIX1] Configurar policy routing para TODOS os IPs
-        routing_ok = False
+        # Configurar policy routing para TODOS os IPs
         if len(ips_publicos) > 1:
             dizer("  " + nome + ": configurando policy routing para " +
                   str(len(ips_publicos)) + " IPs...")
-            routing_ok = configurar_policy_routing_remoto(ssh_pool, ips_publicos)
-            if routing_ok:
-                dizer("  " + nome + ": ✅ policy routing OK")
+            ok_routing = configurar_policy_routing_remoto(ssh_prim, ips_publicos)
+            if ok_routing:
+                dizer("  " + nome + ": policy routing OK")
             else:
-                dizer("  " + nome + ": ⚠️ policy routing falhou (continuando com IP primário)")
+                dizer("  AVISO " + nome + ": policy routing falhou")
             time.sleep(2)
 
-        # [FIX2] Probe SMTP em cada IP (teste básico: banner + EHLO)
+        # Probe SMTP em cada IP
         ips_smtp_ok = []
-        for ip in ips_publicos:
-            ok = probe_smtp_bind_remoto(ssh_pool, ip)
+        for nic in ips_publicos:
+            ip = nic["ip"]
+            ok = probe_smtp_bind_remoto(ssh_prim, ip)
             if ok:
                 ips_smtp_ok.append(ip)
-
-        # [FIX4] Se nenhum IP passou no probe, usar pelo menos o primário
-        if not ips_smtp_ok and primary_ip:
-            dizer("  " + nome + ": ⚠️ todos os IPs falharam probe, usando primário " + primary_ip)
-            ips_smtp_ok = [primary_ip]
 
         if ips_smtp_ok:
             dizer("  " + nome + ": " + str(len(ips_smtp_ok)) + "/" +
                   str(len(ips_publicos)) + " IPs com SMTP OK")
         else:
-            dizer("  " + nome + ": 🛑 todos os IPs sem SMTP")
+            dizer("  " + nome + ": todos os IPs sem SMTP")
             with GLOBAL["vps_quarantine_lock"]:
                 GLOBAL["vps_quarantine"][primary_ip] = {
                     "nome": nome, "motivo": "porta 25 bloqueada"}
 
+        with GLOBAL["aracloud_lock"]:
+            GLOBAL["aracloud_clients_ssh"][primary_ip] = ssh_prim
+
         return {"pem": pem, "primario": primary_ip, "usuario": usuario,
-                "ssh_pool": ssh_pool, "ips": ips_smtp_ok, "server_id": sv_id}
+                "ssh_client": ssh_prim, "ips": ips_smtp_ok, "server_id": sv_id}
 
 
 # ============================================================
-# VALIDAÇÃO SMTP REMOTA COM BIND
+# VALIDAÇÃO SMTP REMOTA COM BIND (V4.0 - script stdin + base64 argv)
 # ============================================================
-def validar_batch_remoto(ssh_pool, src_ip, mx_host, sender_email, emails_batch, timeout=45):
-    """
-    Executa validação RCPT via SSH remoto, com socket.bind(src_ip).
-    Usa base64 para enviar a lista de emails (evita problemas com aspas).
-    """
+VALIDAR_BATCH_SCRIPT = r"""
+import sys,socket,ssl,json,base64
+src_ip=sys.argv[1]
+mx=sys.argv[2]
+sender=sys.argv[3]
+emails=json.loads(base64.b64decode(sys.argv[4]).decode())
+timeout=int(sys.argv[5]) if len(sys.argv)>5 else 45
+results=[]
+try:
+    s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.bind((src_ip,0))
+    s.connect((mx,25))
+    def recv():
+        buf=b''
+        while True:
+            try:
+                d=s.recv(4096)
+                if not d: break
+                buf+=d
+                try:
+                    txt=buf.decode(errors='ignore')
+                    lines=[x for x in txt.split('\r\n') if x]
+                    if lines and len(lines[-1])>=4 and lines[-1][3]==' ': return lines
+                except: pass
+            except socket.timeout: break
+            except: break
+        try: return [buf.decode(errors='ignore')]
+        except: return []
+    def send(c): s.sendall((c+'\r\n').encode())
+    banner=recv()
+    if not banner or not banner[0].startswith('220'):
+        print(json.dumps([{'error':'no_banner','resp':str(banner)[:80]}])); sys.exit(0)
+    send('EHLO mx.validator.net')
+    ehlo1=recv()
+    tls_ok=any('STARTTLS' in l.upper() for l in ehlo1)
+    if tls_ok:
+        send('STARTTLS')
+        st=recv()
+        if st and st[0].startswith('220'):
+            try:
+                ctx=ssl.create_default_context()
+                ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE
+                s=ctx.wrap_socket(s,server_hostname=mx)
+                send('EHLO mx.validator.net'); recv()
+            except Exception as e:
+                print(json.dumps([{'error':'tls_fail','resp':str(e)[:80]}])); sys.exit(0)
+    send('MAIL FROM:<'+sender+'>')
+    mf=recv()
+    if not mf:
+        print(json.dumps([{'error':'mf_drop'}])); sys.exit(0)
+    if not mf[0].startswith('250'):
+        print(json.dumps([{'error':'mf_rejected','code':mf[0][:3],'resp':mf[0][:100]}])); sys.exit(0)
+    for em in emails:
+        send('RCPT TO:<'+em+'>')
+        rr=recv()
+        if not rr:
+            results.append({'email':em,'code':'000','resp':'drop'}); break
+        code=rr[0][:3] if rr else '000'
+        results.append({'email':em,'code':code,'resp':rr[0][:150]})
+    try: send('RSET'); recv()
+    except: pass
+    try: send('QUIT'); s.close()
+    except: pass
+except Exception as e:
+    results.append({'error':str(e)[:100]})
+print(json.dumps(results))
+"""
+
+
+def validar_batch_remoto(ssh_client, src_ip, mx_host, sender_email, emails_batch, timeout=45):
+    """Executa validação RCPT via SSH remoto, com socket.bind(src_ip)."""
     emails_json = json.dumps(emails_batch)
     emails_b64 = base64.b64encode(emails_json.encode()).decode()
 
-    script = '''
-import socket
-import ssl
-import json
-import sys
-import base64
-
-src_ip = "''' + src_ip + '''"
-mx = "''' + mx_host + '''"
-sender = "''' + sender_email + '''"
-emails_b64 = "''' + emails_b64 + '''"
-
-try:
-    emails = json.loads(base64.b64decode(emails_b64).decode())
-except Exception as e:
-    print(json.dumps([{"error": "json_decode", "msg": str(e)[:100]}]))
-    sys.exit(0)
-
-results = []
-
-try:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(''' + str(timeout) + ''')
-    s.bind((src_ip, 0))
-    s.connect((mx, 25))
-    
-    def recv():
-        buf = b""
-        while True:
-            try:
-                d = s.recv(4096)
-                if not d:
-                    break
-                buf += d
-                try:
-                    txt = buf.decode(errors='ignore')
-                    lines = [x for x in txt.split('\\r\\n') if x]
-                    if lines and len(lines[-1]) >= 4 and lines[-1][3] == ' ':
-                        return lines
-                except:
-                    pass
-            except socket.timeout:
-                break
-            except:
-                break
-        try:
-            return [buf.decode(errors='ignore')]
-        except:
-            return []
-    
-    def send(c):
-        s.sendall((c + '\\r\\n').encode())
-    
-    banner = recv()
-    if not banner or not banner[0].startswith('220'):
-        print(json.dumps([{"error": "no_banner", "resp": str(banner)[:80]}]))
-        sys.exit(0)
-    
-    send('EHLO mx.validator.net')
-    ehlo1 = recv()
-    tls_ok = any('STARTTLS' in l.upper() for l in ehlo1)
-    if tls_ok:
-        send('STARTTLS')
-        st = recv()
-        if st and st[0].startswith('220'):
-            try:
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                s = ctx.wrap_socket(s, server_hostname=mx)
-                send('EHLO mx.validator.net')
-                recv()
-            except Exception as e:
-                print(json.dumps([{"error": "tls_fail", "resp": str(e)[:80]}]))
-                sys.exit(0)
-    
-    send('MAIL FROM:<' + sender + '>')
-    mf = recv()
-    if not mf:
-        print(json.dumps([{"error": "mf_drop"}]))
-        sys.exit(0)
-    if not mf[0].startswith('250'):
-        print(json.dumps([{"error": "mf_rejected", "code": mf[0][:3], "resp": mf[0][:100]}]))
-        sys.exit(0)
-    
-    for em in emails:
-        send('RCPT TO:<' + em + '>')
-        rr = recv()
-        if not rr:
-            results.append({"email": em, "code": "000", "resp": "drop"})
-            break
-        code = rr[0][:3] if rr else "000"
-        results.append({"email": em, "code": code, "resp": rr[0][:150]})
-    
+    out, err, rc = ssh_exec_python(
+        ssh_client, VALIDAR_BATCH_SCRIPT,
+        argv_args=[src_ip, mx_host, sender_email, emails_b64, str(timeout)],
+        timeout=timeout + 10
+    )
+    out = out.strip()
+    if not out:
+        return [{"error": "no_output", "stderr": err[:150]}]
     try:
-        send('RSET')
-        recv()
-    except:
-        pass
-    try:
-        send('QUIT')
-        s.close()
-    except:
-        pass
-
-except Exception as e:
-    results.append({"error": str(e)[:100]})
-
-print(json.dumps(results))
-'''
-    try:
-        out, err = ssh_pool.exec_python(script, timeout=timeout + 10)
-        if not out:
-            return [{"error": "no_output", "stderr": err[:150]}]
-        try:
-            data = json.loads(out)
-            return data if isinstance(data, list) else [data]
-        except Exception:
-            return [{"error": "parse", "raw": out[:150]}]
-    except Exception as e:
-        return [{"error": "exec", "msg": str(e)[:100]}]
+        data = json.loads(out)
+        return data if isinstance(data, list) else [data]
+    except Exception:
+        return [{"error": "parse", "raw": out[:150]}]
 
 
 # ============================================================
@@ -2281,8 +2155,8 @@ def salvar_checkpoint_smtp():
             CHECKPOINT.salvar_por_provedor(dict(GLOBAL.get("por_provedor", {})))
         with GLOBAL["stats_lock"]:
             GLOBAL["smtp_aceites_ultima_checkpoint"] = uk
-    except Exception as e:
-        debug_log("salvar_checkpoint_smtp: " + str(e))
+    except Exception:
+        pass
 
 
 def talvez_salvar_checkpoint():
@@ -2316,13 +2190,21 @@ def validar_para_provedor(task):
     prov, mx_list, senders_pool, worker_ctx = task
     wid = worker_ctx.get("worker_id", "---")
     wip = worker_ctx.get("ip", "---")
-    ssh_pool = worker_ctx.get("ssh_pool")
+    ssh_client = worker_ctx.get("ssh_client")
     path = os.path.join(DIR_EMAILS, prov + ".txt")
     res = {"provedor": prov, "aceites": 0, "tentados": 0, "rejeitados": 0,
            "erros": 0, "user_unknown": 0, "smtp_4xx": 0, "smtp_5xx": 0,
            "smtp_retries": 0, "concluido": False, "circuit_breaker": False}
 
-    if not os.path.exists(path) or os.path.getsize(path) == 0 or not senders_pool or not ssh_pool:
+    if not os.path.exists(path) or os.path.getsize(path) == 0 or not senders_pool or not ssh_client:
+        return res
+
+    # Verificar se SSH ainda está vivo
+    try:
+        transport = ssh_client.get_transport()
+        if not transport or not transport.is_active():
+            return res
+    except Exception:
         return res
 
     with GLOBAL["cooldown_lock"]:
@@ -2368,7 +2250,6 @@ def validar_para_provedor(task):
     ciclos_espera = 0
 
     try:
-        # SEM meta_janela — processa até EOF
         while not GLOBAL.get("emergency_stop") and not prover_abort:
             if check_stop_file():
                 break
@@ -2450,7 +2331,7 @@ def validar_para_provedor(task):
                     GLOBAL["smtp_conexoes"] += 1
 
                 results = validar_batch_remoto(
-                    ssh_pool, wip, mx_host, sender['sender_email'],
+                    ssh_client, wip, mx_host, sender['sender_email'],
                     batch, timeout=SSH_EXEC_TIMEOUT)
 
                 if not results:
@@ -2666,10 +2547,31 @@ def worker_loop_validacao(worker_ctx, mxs, senders):
 
 
 # ============================================================
+# FASE 5 - AGUARDAR IPs
+# ============================================================
+def aguardar_ips_aracloud(minimo, timeout_seg=300):
+    definir_fase("FASE 5 - Aguardar IPs Aracloud (" + str(minimo) + ")")
+    inicio = time.time()
+    while time.time() - inicio < timeout_seg:
+        if GLOBAL.get("emergency_stop"):
+            return False
+        with GLOBAL_IP_REG_LOCK:
+            n = len(GLOBAL.get("aracloud_ips_ativos", []))
+        if n >= minimo:
+            dizer("  IPs prontos: " + str(n))
+            return True
+        dizer("  " + str(n) + "/" + str(minimo) + " - a aguardar...")
+        time.sleep(20)
+    with GLOBAL_IP_REG_LOCK:
+        n = len(GLOBAL.get("aracloud_ips_ativos", []))
+    return n > 0
+
+
+# ============================================================
 # FASE 6 - VALIDAÇÃO MASSIVA (500 WORKERS)
 # ============================================================
 def fase_validacao_massiva(mxs, senders):
-    definir_fase("FASE 6 - Validação massiva RCPT-ONLY (500 workers)")
+    definir_fase("FASE 6 - Validacao massiva RCPT-ONLY (500 workers)")
     faltam = fases_faltantes_para_validacao()
     if faltam:
         dizer("  FASE 6 BLOQUEADA: " + ", ".join(faltam))
@@ -2715,8 +2617,15 @@ def fase_validacao_massiva(mxs, senders):
     workers_config = []
     wid_counter = 1
     for nome_serv, info in servidores.items():
-        ssh_pool = info.get("ssh_pool")
-        if not ssh_pool:
+        ssh_client = info.get("ssh_client")
+        if not ssh_client:
+            continue
+        # Verificar se SSH está vivo
+        try:
+            transport = ssh_client.get_transport()
+            if not transport or not transport.is_active():
+                continue
+        except Exception:
             continue
         ips = info.get("ips", [])
         for ip in ips:
@@ -2724,7 +2633,7 @@ def fase_validacao_massiva(mxs, senders):
                 workers_config.append({
                     "worker_id": "W" + str(wid_counter).zfill(3),
                     "ip": ip,
-                    "ssh_pool": ssh_pool,
+                    "ssh_client": ssh_client,
                     "servidor": nome_serv,
                     "idx": wid_counter - 1,
                 })
@@ -2761,7 +2670,7 @@ def fase_validacao_massiva(mxs, senders):
     salvar_checkpoint_smtp()
     CHECKPOINT.salvar_config(GLOBAL["exec_id"], GLOBAL.get("ip_colab"), status="RUNNING")
     if not GLOBAL.get("emergency_stop"):
-        dizer("[STATUS] VALIDAÇÃO CONCLUÍDA.")
+        dizer("[STATUS] VALIDACAO CONCLUIDA.")
         GLOBAL["status"] = "COMPLETED"
         with GLOBAL["stats_lock"]:
             uk = GLOBAL["smtp_user_unknown"]
@@ -2769,7 +2678,7 @@ def fase_validacao_massiva(mxs, senders):
         CHECKPOINT.salvar_config(GLOBAL["exec_id"], GLOBAL.get("ip_colab"),
                                  status="COMPLETED")
         marcar_fase("FASE6_VALIDACAO", True,
-                    str(val) + " válidos / " + str(uk) + " unknowns")
+                    str(val) + " validos / " + str(uk) + " unknowns")
 
 
 # ============================================================
@@ -2821,7 +2730,7 @@ def main():
     CHECKPOINT._carregar_tudo()
     config = CHECKPOINT.obter_config()
     if config.get("status") == "COMPLETED":
-        print("[FIM] Validação já concluída. A sair.", flush=True)
+        print("[FIM] Validacao ja concluida. A sair.", flush=True)
         sys.exit(0)
     tem_checkpoint = CHECKPOINT.existe_checkpoint()
     if tem_checkpoint:
@@ -2883,7 +2792,7 @@ def main():
     time.sleep(1)
 
     dizer("VERISCOPE VALIDATOR V4.0 RCPT-ONLY [" + execution_id + "]")
-    dizer("100 IPs x 5 workers = 500 workers | SEM DATA/DNS/deSEC/DKIM")
+    dizer("100 IPs x 5 workers = 500 workers | Policy Routing stdin+argv")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
 
     senders = []
@@ -2991,12 +2900,12 @@ def main():
             err = GLOBAL.get("smtp_erros", 0)
 
         print("\n" + "=" * 70, flush=True)
-        print("VALIDAÇÃO TERMINADA - " + str(GLOBAL.get('exec_id')), flush=True)
+        print("VALIDACAO TERMINADA - " + str(GLOBAL.get('exec_id')), flush=True)
         print("  RCPT tentados    : " + "{:,}".format(tent_tot), flush=True)
-        print("  Válidos (250)    : " + "{:,}".format(val_tot), flush=True)
+        print("  Validos (250)    : " + "{:,}".format(val_tot), flush=True)
         print("  USER_UNKNOWN     : " + "{:,}".format(uk_tot) + " (novos)", flush=True)
         print("  Blacklist total  : " + "{:,}".format(uk_bl), flush=True)
-        print("  Conexões         : " + "{:,}".format(con), flush=True)
+        print("  Conexoes         : " + "{:,}".format(con), flush=True)
         print("  Erros            : " + "{:,}".format(err), flush=True)
         print("  4xx / 5xx        : " + "{:,}".format(s4) + " / " + "{:,}".format(s5), flush=True)
         print("  Retries / Aband. : " + "{:,}".format(ret) + " / " + "{:,}".format(ab), flush=True)
