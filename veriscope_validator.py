@@ -1,23 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE VALIDATOR V5.3 COMPLETO E CORRIGIDO
-==============================================
-ARQUITETURA: 10+ servidores Aracloud x 10 IPs x 5 workers = ate 500 workers
-
-CORRECOES V5.3 (desta versao):
-[G7] SSH key loading EXPLICITO com pkey (como script de teste que funcionou)
-     - Carrega RSAKey/Ed25519Key/ECDSAKey UMA vez, reusa em todas conexoes
-     - Fallback multi-tipo de chave (pem pode ser qualquer algoritmo)
-[G8] SSH_ATTEMPT_TIMEOUT = 10s (6s era agressivo para servidores com latencia)
-[G9] Segunda tentativa SSH com 20s para servidores que falham primeira passada
-[G10] Logar excecao real do SSH (nao apenas "sem SSH em nenhum IP")
-[G11] Fix lambda closure em ThreadPoolExecutor.map
-
-CORRECOES V5.2: [G1]-[G6] (deadline absoluta, SSH paralelo, credenciais paralelo,
-                probes chunks, log por conta, 500 workers)
-CORRECOES V5.1: [B1]-[B12] (pool SSH, sys.exit, probes paralelos, fechar SSH,
-                rotacao logs, HF_TOKEN, validacao setup, timeouts, retry cap, EHLO pos-TLS)
-CORRECOES V5.0: [F1]-[F6] (flush, policy routing, Neutron, 500 workers, dedup, paths)
+VERISCOPE VALIDATOR V5.4 DEFINITIVO
+====================================
+CORRECOES V5.4:
+- Pre-check porta 22 com socket (3s) ANTES de tentar SSH — nao perde tempo
+- Diagnostico detalhado por IP: reporta erro EXATO (refused/timeout/auth/host key)
+- Deteccao automatica do tipo de chave (RSA/Ed25519/ECDSA) no k.pem
+- SSH paralelo com timeout curto + 2a tentativa so nos IPs que parecem abertos
+- Se todos os IPs de um servidor falharem, reporta causa raiz clara
 """
 import os, sys, ssl, time, socket, json, tempfile, base64, ipaddress, shlex
 import subprocess, threading, resource, re, gc, csv, queue
@@ -75,9 +65,6 @@ try:
 except Exception:
     pass
 
-# ============================================================
-# CONSTANTES
-# ============================================================
 CLEAR_SCREEN = "\033[2J\033[H"
 STOP_FILE = "/tmp/veriscope_validator_stop"
 MAX_EXECUTION_SECONDS = 5 * 3600 + 40 * 60
@@ -116,11 +103,11 @@ CHECKPOINT_SAVE_INTERVAL = 2000
 CHECKPOINT_TIME_INTERVAL = 3600
 
 ARACLOUD_AUTH_URL = "https://vhi.servermania.com:5000/v3"
-# [G8] Timeout SSH aumentado para 10s (6s era agressivo)
-SSH_CONNECT_TIMEOUT = 10
-SSH_ATTEMPT_TIMEOUT = 10
-# [G9] Segunda tentativa com timeout maior
-SSH_RETRY_TIMEOUT = 20
+# [V5.4] Timeouts SSH mais curtos + pre-check de porta
+SSH_PORT_CHECK_TIMEOUT = 3
+SSH_CONNECT_TIMEOUT = 8
+SSH_ATTEMPT_TIMEOUT = 8
+SSH_RETRY_TIMEOUT = 15
 SSH_EXEC_TIMEOUT = 60
 FASE25_BUDGET_SEG = 600
 PROBE_TIMEOUT = 12
@@ -182,9 +169,6 @@ PROVEDORES_ASIATICOS = {
     "yahoo.co.jp", "pchome.com.tw",
 }
 
-# ============================================================
-# CAMINHOS DINAMICOS
-# ============================================================
 def _obter_base_dir():
     candidatos = []
     gh = os.environ.get("GITHUB_WORKSPACE")
@@ -281,9 +265,6 @@ def diagnostico_ambiente_hf():
     print("=" * 80 + "\n", flush=True)
 
 
-# ============================================================
-# CHECKPOINT MANAGER
-# ============================================================
 class CheckpointManager:
     def __init__(self):
         self.locks = {
@@ -757,9 +738,6 @@ def espaco_disco_livre_gb(path=None):
         return -1.0
 
 
-# ============================================================
-# MONITORING
-# ============================================================
 def render_dashboard_text():
     if not GLOBAL:
         return
@@ -789,7 +767,7 @@ def render_dashboard_text():
     ips_tot = len(GLOBAL.get("aracloud_ips_ativos", []))
     print(CLEAR_SCREEN, end="", flush=True)
     print("+" + "=" * 76 + "+", flush=True)
-    print("| VERISCOPE VALIDATOR V5.3 | " + modo + " | {:02d}:{:02d}:{:02d} | {}".format(h, m, s, ds), flush=True)
+    print("| VERISCOPE VALIDATOR V5.4 | " + modo + " | {:02d}:{:02d}:{:02d} | {}".format(h, m, s, ds), flush=True)
     print("| STATUS: " + str(GLOBAL.get("status", "UNKNOWN")), flush=True)
     print("| FASE: " + str(GLOBAL.get("fase_atual", "?"))[:70], flush=True)
     print("+" + "-" * 76 + "+", flush=True)
@@ -891,9 +869,6 @@ def check_stop_file():
     return False
 
 
-# ============================================================
-# FASE 0 - IP COLAB
-# ============================================================
 def obter_ip_colab():
     definir_fase("FASE 0 - IP do Colab + blacklists")
     config = CHECKPOINT.obter_config()
@@ -946,9 +921,6 @@ def verificar_blacklists(ip):
         dizer("IP limpo em " + str(len(listas)) + " listas")
 
 
-# ============================================================
-# FASE 1 - SENDERS
-# ============================================================
 def carregar_senders():
     definir_fase("FASE 1 - Remetentes MAIL FROM")
     if fase_ja_completa("FASE1_SENDERS") and GLOBAL.get("senders"):
@@ -1017,9 +989,6 @@ def listar_ficheiros_repo():
     raise ultima if ultima else RuntimeError("fail")
 
 
-# ============================================================
-# FASE 2B - PROVEDORES + MX
-# ============================================================
 def descobrir_provedores_reais():
     definir_fase("FASE 2B - Provedores + MX")
     todos = listar_ficheiros_repo()
@@ -1064,9 +1033,6 @@ def resolver_mxs_paralelo(provedores):
     return out
 
 
-# ============================================================
-# FASE 2C - DOWNLOAD EMAILS
-# ============================================================
 def _heartbeat_snapshot(ev):
     ultimo = -1
     while not ev.is_set():
@@ -1296,9 +1262,6 @@ def processar_provedor_emails(args):
     return prov, total
 
 
-# ============================================================
-# FASE 2D - BLACKLIST
-# ============================================================
 def baixar_unknowns_acumulado():
     definir_fase("FASE 2D - Blacklist USER_UNKNOWN (dedup)")
     unknowns = set()
@@ -1419,9 +1382,6 @@ def upload_unknowns_hf():
         dizer("  AVISO upload blacklist: " + str(e)[:100])
 
 
-# ============================================================
-# FASE 2.5 - ARACLOUD MANAGER
-# ============================================================
 def ip_publico_valido(ip):
     if not ip:
         return False
@@ -1726,7 +1686,7 @@ class SSHClientPool:
         self.pools = {}
         self.locks = {}
 
-    def get_client(self, ip, pem_path, usuario="ubuntu"):
+    def get_client(self, ip, pem_path, pkey, usuario="ubuntu"):
         with GLOBAL_SSH_POOL_LOCK:
             if ip not in self.pools:
                 self.pools[ip] = []
@@ -1736,10 +1696,9 @@ class SSHClientPool:
             for client in self.pools[ip]:
                 return client
             try:
-                pkey = _carregar_pkey(pem_path)
                 client = paramiko.SSHClient()
                 client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-                if pkey:
+                if pkey is not None:
                     client.connect(hostname=ip, username=usuario, pkey=pkey,
                                    timeout=SSH_CONNECT_TIMEOUT, banner_timeout=SSH_CONNECT_TIMEOUT,
                                    auth_timeout=SSH_CONNECT_TIMEOUT, allow_agent=False,
@@ -1776,17 +1735,50 @@ class SSHClientPool:
 SSH_POOL = SSHClientPool()
 
 
-# [G7] Carregar chave explicitamente com fallback multi-tipo
+# [V5.4] Carregador universal de chave privada
 def _carregar_pkey(pem_path):
-    """Carrega a chave privada uma vez. Tenta RSA, Ed25519, ECDSA."""
+    """Detecta e carrega RSA, Ed25519, ECDSA, DSA. Retorna (pkey, tipo) ou (None, erro)."""
     if not pem_path or not os.path.exists(pem_path):
-        return None
+        return None, "ficheiro nao existe"
+    # Tenta cada tipo de chave em ordem de probabilidade
     for key_class in (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey):
         try:
-            return key_class.from_private_key_file(pem_path)
+            pkey = key_class.from_private_key_file(pem_path)
+            return pkey, key_class.__name__.replace("Key", "")
         except Exception:
             continue
-    return None
+    # Fallback: tentar com DSA
+    try:
+        pkey = paramiko.DSSKey.from_private_key_file(pem_path)
+        return pkey, "DSA"
+    except Exception:
+        pass
+    return None, "tipo de chave nao reconhecido (RSA/Ed25519/ECDSA falharam)"
+
+
+# [V5.4] Pre-check de porta com socket puro - rapido (3s)
+def _porta_aberta(ip, porta=22, timeout=SSH_PORT_CHECK_TIMEOUT):
+    """Retorna (True, None) ou (False, motivo_exato)."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect((ip, porta))
+        s.close()
+        return True, None
+    except socket.timeout:
+        return False, "timeout (firewall ou servidor desligado)"
+    except ConnectionRefusedError:
+        return False, "connection refused (porta fechada)"
+    except OSError as e:
+        if e.errno == 113:  # No route to host
+            return False, "no route (rede inalcançavel)"
+        if e.errno == 101:  # Network unreachable
+            return False, "network unreachable"
+        if e.errno == 111:
+            return False, "connection refused"
+        return False, "OSError " + str(e.errno)
+    except Exception as e:
+        return False, type(e).__name__
 
 
 class AracloudManager:
@@ -1918,18 +1910,45 @@ class AracloudManager:
             pass
         return None
 
-    # [G7]+[G8]+[G9]+[G10]+[G11] SSH robusto com pkey explicito
+    # [V5.4] SSH com diagnostico EXATO por IP
     def _abrir_ssh(self, nome, ips, pem_path):
+        """Retorna (ssh_client, ip, usuario, diagnostico_dict)"""
         if paramiko is None or not pem_path or not os.path.exists(pem_path) or not ips:
-            return None, None, None
+            return None, None, None, {"erro": "paramiko/pem/ips invalidos"}
 
-        # [G7] Carregar chave UMA vez (como script de teste)
-        pkey = _carregar_pkey(pem_path)
+        # Carregar chave UMA VEZ
+        pkey, tipo_chave = _carregar_pkey(pem_path)
         if pkey is None:
-            dizer("  " + nome + ": ERRO ao carregar pem (RSA/Ed25519/ECDSA falharam)")
-            return None, None, None
+            return None, None, None, {"erro": "chave k.pem invalida: " + str(tipo_chave)}
 
-        def tenta(ip, usuario, timeout_val):
+        diagnostico = {"tipo_chave": tipo_chave, "ips_testados": len(ips), "detalhes": {}}
+
+        # FASE 1: Pre-check rapido de porta 22 em todos os IPs (3s cada, paralelo)
+        def check_porta(ip):
+            aberto, motivo = _porta_aberta(ip, 22, SSH_PORT_CHECK_TIMEOUT)
+            return ip, aberto, motivo
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(ips))) as ex:
+            port_results = list(ex.map(lambda ip: check_porta(ip), ips))
+
+        ips_abertos = []
+        for ip, aberto, motivo in port_results:
+            diagnostico["detalhes"][ip] = {"porta22": "aberta" if aberto else motivo}
+            if aberto:
+                ips_abertos.append(ip)
+
+        if not ips_abertos:
+            # Todos fechados - causa raiz quase de certeza: firewall do Colab IP
+            causas = {}
+            for ip, aberto, motivo in port_results:
+                causas[motivo] = causas.get(motivo, 0) + 1
+            causa_principal = max(causas.keys(), key=lambda k: causas[k])
+            diagnostico["causa_raiz"] = causa_principal + " em todos os IPs"
+            diagnostico["acao"] = "Abrir porta 22 no security group da ServerMania para o IP do Colab"
+            return None, None, None, diagnostico
+
+        # FASE 2: SSH real apenas nos IPs com porta aberta
+        def tenta_ssh(ip, usuario, timeout_val):
             try:
                 c = paramiko.SSHClient()
                 c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -1937,42 +1956,61 @@ class AracloudManager:
                           timeout=timeout_val, banner_timeout=timeout_val,
                           auth_timeout=timeout_val, allow_agent=False,
                           look_for_keys=False)
-                return (ip, usuario, c)
+                return (ip, usuario, c, None)
             except Exception as e:
-                # [G10] Guardar excecao para debug
-                debug_log("SSH " + nome + " " + ip + " " + usuario + ": " + type(e).__name__ + " " + str(e)[:100])
-                return None
+                return (ip, usuario, None, type(e).__name__ + ": " + str(e)[:80])
 
-        # Primeira passada: timeout curto (10s)
         for usuario in ("ubuntu", "root"):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(ips))) as ex:
-                # [G11] Fix lambda closure com default arg
-                rs = [x for x in ex.map(lambda ip, u=usuario: tenta(ip, u, SSH_ATTEMPT_TIMEOUT), ips) if x is not None]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ips_abertos))) as ex:
+                rs = [x for x in ex.map(
+                    lambda ip, u=usuario: tenta_ssh(ip, u, SSH_ATTEMPT_TIMEOUT),
+                    ips_abertos) if x[2] is not None]
             if rs:
-                ip, usr, cli = rs[0]
-                for _i2, _u2, c2 in rs[1:]:
+                ip, usr, cli, _ = rs[0]
+                for _i2, _u2, c2, _ in rs[1:]:
                     try:
                         c2.close()
                     except Exception:
                         pass
-                return cli, ip, usr
+                diagnostico["sucesso"] = True
+                diagnostico["ip_funcional"] = ip
+                diagnostico["usuario"] = usr
+                diagnostico["pkey_obj"] = pkey
+                return cli, ip, usr, diagnostico
 
-        # [G9] Segunda passada: timeout maior (20s) - servidores lentos
-        dizer("  " + nome + ": primeira passada SSH falhou, a tentar com timeout 20s...")
+            # Guarda erros nos detalhes
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ips_abertos))) as ex:
+                all_results = list(ex.map(
+                    lambda ip, u=usuario: tenta_ssh(ip, u, SSH_ATTEMPT_TIMEOUT),
+                    ips_abertos))
+            for ip, usr, cli, err in all_results:
+                if err:
+                    diagnostico["detalhes"].setdefault(ip, {})["ssh_" + usr] = err
+
+        # 2a tentativa com timeout maior so nos IPs que responderam mas nao autenticaram
+        dizer("  " + nome + ": 1a tentativa SSH falhou, 2a com timeout " + str(SSH_RETRY_TIMEOUT) + "s...")
         for usuario in ("ubuntu", "root"):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(ips))) as ex:
-                rs = [x for x in ex.map(lambda ip, u=usuario: tenta(ip, u, SSH_RETRY_TIMEOUT), ips) if x is not None]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ips_abertos))) as ex:
+                rs = [x for x in ex.map(
+                    lambda ip, u=usuario: tenta_ssh(ip, u, SSH_RETRY_TIMEOUT),
+                    ips_abertos) if x[2] is not None]
             if rs:
-                ip, usr, cli = rs[0]
-                for _i2, _u2, c2 in rs[1:]:
+                ip, usr, cli, _ = rs[0]
+                for _i2, _u2, c2, _ in rs[1:]:
                     try:
                         c2.close()
                     except Exception:
                         pass
-                dizer("  " + nome + ": SSH OK na 2a tentativa (timeout 20s)")
-                return cli, ip, usr
+                diagnostico["sucesso"] = True
+                diagnostico["ip_funcional"] = ip
+                diagnostico["usuario"] = usr
+                diagnostico["pkey_obj"] = pkey
+                dizer("  " + nome + ": SSH OK na 2a tentativa")
+                return cli, ip, usr, diagnostico
 
-        return None, None, None
+        diagnostico["causa_raiz"] = "autenticacao falhou em todos os IPs (username ou chave errada)"
+        diagnostico["acao"] = "Verificar se username ubuntu/root e se k.pem corresponde ao servidor"
+        return None, None, None, diagnostico
 
     def _enriquecer_nics_via_neutron(self, nome, server_id, nics_basic):
         token = self.tokens.get(nome)
@@ -2024,7 +2062,7 @@ class AracloudManager:
         total_ips = 0
         contas_funcionais = 0
         servidores_info = {}
-        falhas = []
+        relatorio_contas = []
 
         prazo = time.time() + FASE25_BUDGET_SEG
         mw = min(12, len(credenciais) or 1)
@@ -2042,11 +2080,14 @@ class AracloudManager:
                             servidores_info[nome] = info
                             contas_funcionais += 1
                             total_ips += len(info["ips_smtp_ok"])
+                            relatorio_contas.append((nome, "OK", str(len(info["ips_smtp_ok"])) + " IPs"))
+                        elif info:
+                            relatorio_contas.append((nome, "SEM SMTP", info.get("motivo_falha", "")))
                         else:
-                            falhas.append(nome)
+                            relatorio_contas.append((nome, "FALHOU", "sem info"))
                     except Exception as e:
                         dizer("  AVISO " + nome + ": " + str(e)[:100])
-                        falhas.append(nome)
+                        relatorio_contas.append((nome, "ERRO", str(e)[:80]))
             except concurrent.futures.TimeoutError:
                 dizer("  Deadline FASE2.5 (" + str(FASE25_BUDGET_SEG) +
                       "s) atingida - a continuar com " + str(contas_funcionais) + " servidores")
@@ -2055,8 +2096,13 @@ class AracloudManager:
             except Exception:
                 executor.shutdown(wait=False)
 
-        if falhas:
-            dizer("  Falhas: " + ", ".join(falhas[:10]) + ("..." if len(falhas) > 10 else ""))
+        # Relatorio detalhado
+        dizer("")
+        dizer("  ═══ RELATORIO DE CONTAS ARACLOUD ═══")
+        for nome, estado, detalhe in sorted(relatorio_contas):
+            status = "✅" if estado == "OK" else ("⏳" if estado == "SEM SMTP" else "❌")
+            dizer("  " + status + " " + nome + ": " + estado + " - " + detalhe[:60])
+        dizer("  ═════════════════════════════════════")
 
         with GLOBAL["aracloud_lock"]:
             GLOBAL["servidores_info"] = servidores_info
@@ -2089,17 +2135,17 @@ class AracloudManager:
         cred = dados["cred"]
         pem = dados["pem_path"]
         if not pem:
-            return None
+            return {"motivo_falha": "sem k.pem"}
 
         t_ini = time.time()
         token = self._autenticar(nome, cred)
         if not token:
-            dizer("  " + nome + ": auth FALHOU (401) - password errada ou conta suspensa no HF")
-            return None
+            dizer("  ❌ " + nome + ": auth FALHOU (401) - password errada no HF")
+            return {"motivo_falha": "auth 401 - password errada"}
         sv = self._listar_servidor(nome, cred)
         if not sv:
-            dizer("  " + nome + ": servidor nao encontrado na API")
-            return None
+            dizer("  ❌ " + nome + ": servidor nao encontrado na API")
+            return {"motivo_falha": "servidor nao encontrado"}
         sv_id = sv.get("id")
 
         ips_basicos = []
@@ -2117,18 +2163,27 @@ class AracloudManager:
             dizer("  " + nome + ": " + str(len(ips_basicos)) + " IPs descobertos")
 
         if not ips_basicos:
-            return None
+            return {"motivo_falha": "sem IPs publicos"}
 
         ips_enriquecidos = self._enriquecer_nics_via_neutron(nome, sv_id, ips_basicos)
 
-        ssh_client, primary_ip, usuario = self._abrir_ssh(
+        # [V5.4] SSH com diagnostico detalhado
+        ssh_client, primary_ip, usuario, diag = self._abrir_ssh(
             nome, [n["ip"] for n in ips_enriquecidos], pem)
+
         if not ssh_client:
-            dizer("  " + nome + ": SEM SSH em nenhum IP (" +
-                  "{:.0f}".format(time.time() - t_ini) + "s) - VERIFICAR: firewall porta 22, k.pem correto, servidor ativo")
-            return None
-        dizer("  " + nome + ": SSH ok via " + primary_ip + " em " +
-              "{:.0f}".format(time.time() - t_ini) + "s")
+            causa = diag.get("causa_raiz", diag.get("erro", "desconhecido"))
+            acao = diag.get("acao", "")
+            dizer("  ❌ " + nome + ": SEM SSH - " + causa)
+            if acao:
+                dizer("     ACAO: " + acao)
+            # Log detalhado por IP
+            for ip, det in diag.get("detalhes", {}).items():
+                debug_log("  " + nome + " IP " + ip + ": " + str(det))
+            return {"motivo_falha": causa, "pem": pem}
+
+        dizer("  ✅ " + nome + ": SSH ok via " + primary_ip + " (chave " +
+              diag.get("tipo_chave", "?") + ") em " + "{:.0f}".format(time.time() - t_ini) + "s")
 
         ok_setup, out, err = executar_setup_remoto(ssh_client, ips_enriquecidos, timeout=60)
         if ok_setup:
@@ -2150,7 +2205,7 @@ class AracloudManager:
                 debug_log("  " + nome + " IP " + nic["ip"] + ": SMTP falhou")
 
         if not ips_smtp_ok:
-            dizer("  " + nome + ": todos os IPs sem SMTP - quarentena")
+            dizer("  ⏳ " + nome + ": todos os IPs sem SMTP - quarentena")
             with GLOBAL["vps_quarantine_lock"]:
                 GLOBAL["vps_quarantine"][primary_ip] = {
                     "nome": nome, "motivo": "porta 25 bloqueada"}
@@ -2158,17 +2213,17 @@ class AracloudManager:
                 ssh_client.close()
             except Exception:
                 pass
-            return None
+            return {"motivo_falha": "porta 25 bloqueada em todos os IPs", "pem": pem}
 
-        dizer("  " + nome + ": " + str(len(ips_smtp_ok)) + "/" +
+        dizer("  ✅ " + nome + ": " + str(len(ips_smtp_ok)) + "/" +
               str(len(ips_enriquecidos)) + " IPs com SMTP OK")
+
+        # Guarda pkey para uso posterior no SSHClientPool
         return {"pem": pem, "primario": primary_ip, "usuario": usuario,
-                "ssh_client": ssh_client, "ips_smtp_ok": ips_smtp_ok, "server_id": sv_id}
+                "ssh_client": ssh_client, "ips_smtp_ok": ips_smtp_ok, "server_id": sv_id,
+                "pkey": diag.get("pkey_obj")}
 
 
-# ============================================================
-# CLASSIFICAR RESPOSTA SMTP
-# ============================================================
 def classificar_resposta_smtp(smtp_code, smtp_message, provedor):
     code = int(smtp_code) if smtp_code else 0
     msg_low = str(smtp_message or "").lower()
@@ -2211,9 +2266,6 @@ def classificar_resposta_smtp(smtp_code, smtp_message, provedor):
     return "DESCONHECIDA"
 
 
-# ============================================================
-# RETRY + GREYLIST QUEUES
-# ============================================================
 class RetryQueue:
     def __init__(self):
         self.items = deque()
@@ -2331,9 +2383,6 @@ def agregar_por_provedor(prov, res):
     return dict(atual)
 
 
-# ============================================================
-# NUCLEO: VALIDAR PROVEDOR
-# ============================================================
 def validar_para_provedor(task):
     prov, mx_list, senders_pool, worker_ctx = task
     wip = worker_ctx.get("ip", "---")
@@ -2607,9 +2656,6 @@ def validar_para_provedor(task):
     return res
 
 
-# ============================================================
-# WORKER LOOP
-# ============================================================
 def worker_loop_validacao(worker_ctx, mxs, senders):
     idx = worker_ctx.get("idx", 0)
     todos = list(PROVEDORES_USAVEIS)
@@ -2668,9 +2714,6 @@ def worker_loop_validacao(worker_ctx, mxs, senders):
             GLOBAL["workers_ativos"] = max(0, GLOBAL.get("workers_ativos", 0) - 1)
 
 
-# ============================================================
-# FASE 6 - VALIDACAO MASSIVA
-# ============================================================
 def fase_validacao_massiva(mxs, senders):
     definir_fase("FASE 6 - Validacao massiva RCPT-ONLY (ate 500 workers)")
     faltam = fases_faltantes_para_validacao()
@@ -2722,11 +2765,12 @@ def fase_validacao_massiva(mxs, senders):
         except Exception:
             continue
         pem = info.get("pem", "")
+        pkey = info.get("pkey")
         usuario = info.get("usuario", "ubuntu")
         for ip_info in info.get("ips_smtp_ok", []):
             ip = ip_info["ip"] if isinstance(ip_info, dict) else ip_info
             for i in range(WORKERS_POR_IP):
-                worker_ssh = SSH_POOL.get_client(ip, pem, usuario)
+                worker_ssh = SSH_POOL.get_client(ip, pem, pkey, usuario)
                 if not worker_ssh:
                     continue
                 workers_config.append({
@@ -2775,9 +2819,6 @@ def fase_validacao_massiva(mxs, senders):
                     str(val) + " validos / " + str(uk) + " unknowns")
 
 
-# ============================================================
-# FICHEIROS FINAIS
-# ============================================================
 def gerar_ficheiros_finais():
     definir_fase("FICHEIROS FINAIS")
     try:
@@ -2813,9 +2854,6 @@ def salvar_logs_hf():
         pass
 
 
-# ============================================================
-# MAIN
-# ============================================================
 def main():
     global LOG_FILE, DEBUG_LOG, ARACLOUD_MGR_SINGLETON
 
@@ -2890,9 +2928,8 @@ def main():
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
 
-    dizer("VERISCOPE VALIDATOR V5.3 RCPT-ONLY [" + execution_id + "]")
-    dizer("SSH com pkey explicito | timeout 10s + retry 20s | deadline FASE2.5: " +
-          str(FASE25_BUDGET_SEG) + "s")
+    dizer("VERISCOPE VALIDATOR V5.4 DEFINITIVO [" + execution_id + "]")
+    dizer("SSH com pre-check porta 22 + diagnostico detalhado + chave auto-detect")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
 
     senders = []
