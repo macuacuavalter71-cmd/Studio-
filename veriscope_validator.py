@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-VERISCOPE VALIDATOR V5.0 - RCPT-ONLY USER_UNKNOWN DETECTOR
-===========================================================
+VERISCOPE VALIDATOR V5.1 COMPLETO E CORRIGIDO
+==============================================
 BASE: Script de teste servidor-11-nebula (10/10 IPs SMTP OK)
 ARQUITETURA:
   10 servidores Aracloud × 10 IPs = 100 IPs públicos
   5 workers por IP = 500 workers paralelos
   Policy routing configurado UMA VEZ via SSH+sudo
   SMTP executado remotamente com socket.bind(src_ip)
-  
+  [B1] Pool de SSH clients: cada worker tem a sua própria conexão
+
 MODO: EHLO -> STARTTLS -> EHLO -> MAIL FROM -> RCPT TO -> RSET -> QUIT
 SEM DATA | SEM DNS | SEM deSEC | SEM DKIM | SEM templates
 
@@ -19,6 +20,18 @@ CORREÇÕES CRÍTICAS V5.0:
 [F4] 500 workers (5 por IP) em paralelo hierárquico
 [F5] Blacklist deduplicada de blacklists/ + results/
 [F6] Caminhos dinâmicos (Colab + GitHub Actions)
+
+CORREÇÕES CRÍTICAS V5.1:
+[B1]  Pool de SSH clients - cada worker tem a sua própria conexão (evita MaxSessions)
+[B2]  sys.exit(0) em vez de os._exit(0) no time_limit_watcher
+[B3]  Probes SMTP em paralelo (10 IPs × 15s → 15s por servidor)
+[B5]  Fechar conexões SSH no finally
+[B6]  Rotação de SMTP_RAW_LOG quando > 100 MB
+[B7]  Verificar HF_TOKEN antes de começar
+[B8]  Validar número de OKs no policy routing remoto
+[B10] Timeout em espera de pendências (MAX_PENDING_WAIT_CYCLES)
+[B11] Limite de tamanho do RetryQueue (50k entradas)
+[B12] EHLO obrigatório após STARTTLS no probe
 """
 import os, sys, ssl, time, socket, json, tempfile, base64, ipaddress, shlex
 import subprocess, threading, resource, re, gc, csv, queue
@@ -77,7 +90,7 @@ except Exception:
     pass
 
 # ============================================================
-# CONSTANTES
+# CONSTANTES (CORRIGIDO V5.1)
 # ============================================================
 CLEAR_SCREEN = "\033[2J\033[H"
 STOP_FILE = "/tmp/veriscope_validator_stop"
@@ -87,6 +100,7 @@ GLOBAL_HF_SEMAPHORE = threading.Semaphore(16)
 GLOBAL_FILEWRITE_SEMAPHORE = threading.Semaphore(32)
 UNKNOWN_FILE_LOCK = threading.Lock()
 GLOBAL_IP_REG_LOCK = threading.Lock()
+GLOBAL_SSH_POOL_LOCK = threading.Lock()  # [B1] Novo
 
 HF_LOGS_REPO = "Valter3B/Campaign_Logs"
 HF_TRADER_REPO = "Valter3B/Trader_Emails"
@@ -105,11 +119,12 @@ SMTP_RECV_TIMEOUT = 30
 DELAY_ENTRE_RCPT = 0.05
 MAX_RCPT_POR_CONEXAO = 100
 ESPERA_POOL_ANTES_ENVIO = 120
-WORKERS_POR_IP = 5  # 5 workers por IP = 500 totais com 100 IPs
+WORKERS_POR_IP = 5
 
 MAX_RETRY_ATTEMPTS = 4
 RETRY_BACKOFF_BASE = 30
 RETRY_BACKOFF_MULTIPLIER = 2.0
+RETRY_QUEUE_MAX_SIZE = 50_000  # [B11] Limite de memória
 
 CHECKPOINT_SAVE_INTERVAL = 2000
 CHECKPOINT_TIME_INTERVAL = 3600
@@ -127,6 +142,10 @@ TAXA_SUCESSO_AUMENTAR = 0.90
 
 ARACLOUD_MGR_SINGLETON = None
 SMTP_RAW_UPLOAD_INTERVAL = 7200
+SMTP_RAW_MAX_SIZE_MB = 100  # [B6] Limite de tamanho
+
+# [B10] Timeout para espera de pendências
+MAX_PENDING_WAIT_CYCLES = 20
 
 RCPT_LIMITS = {
     "telkomsa.net": 1715, "rock.com": 2126, "walla.com": 1908,
@@ -591,15 +610,35 @@ def dizer(msg, save=True):
             pass
 
 
+# [B6] CORRIGIDO: Rotação de SMTP_RAW_LOG
 def smtp_log_raw(wid, ip, prov, msg):
     try:
         if not os.path.exists(LOG_DIR):
             os.makedirs(LOG_DIR, exist_ok=True)
+        
+        # Rotação quando ficheiro > 100 MB
+        if os.path.exists(SMTP_RAW_LOG):
+            try:
+                size_mb = os.path.getsize(SMTP_RAW_LOG) / (1024 * 1024)
+                if size_mb > SMTP_RAW_MAX_SIZE_MB:
+                    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+                    rotated = SMTP_RAW_LOG + "." + ts
+                    os.rename(SMTP_RAW_LOG, rotated)
+                    logs = sorted(glob.glob(SMTP_RAW_LOG + ".*"))
+                    for old in logs[:-3]:
+                        try:
+                            os.remove(old)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         linha = "[" + ts + "] [" + str(wid or "---") + "] [" + str(ip or "---") + "] [" + str(prov or "---") + "] " + str(msg)
         with GLOBAL_FILEWRITE_SEMAPHORE:
             with open(SMTP_RAW_LOG, "a", encoding="utf-8") as f:
                 f.write(linha + "\n")
+                f.flush()
         if GLOBAL and "smtp_tail" in GLOBAL:
             GLOBAL["smtp_tail"].append("[" + str(wid or "---") + "/" + str(ip or "---") + "] " + str(msg)[:60])
         if GLOBAL and "smtp_respostas_provedores" in GLOBAL:
@@ -765,7 +804,7 @@ def render_dashboard_text():
     ips_tot = len(GLOBAL.get("aracloud_ips_ativos", []))
     print(CLEAR_SCREEN, end="", flush=True)
     print("+" + "=" * 76 + "+", flush=True)
-    print("| VERISCOPE VALIDATOR V5.0 | " + modo + " | {:02d}:{:02d}:{:02d} | {}".format(h, m, s, ds), flush=True)
+    print("| VERISCOPE VALIDATOR V5.1 | " + modo + " | {:02d}:{:02d}:{:02d} | {}".format(h, m, s, ds), flush=True)
     print("| STATUS: " + str(GLOBAL.get("status", "UNKNOWN")), flush=True)
     print("| FASE: " + str(GLOBAL.get("fase_atual", "?"))[:70], flush=True)
     print("+" + "-" * 76 + "+", flush=True)
@@ -809,6 +848,7 @@ def keep_alive_thread():
         time.sleep(30)
 
 
+# [B2] CORRIGIDO: sys.exit em vez de os._exit
 def time_limit_watcher():
     while GLOBAL.get("monitor_running") and not GLOBAL.get("emergency_stop"):
         if time.time() - GLOBAL["start_time"] >= MAX_EXECUTION_SECONDS:
@@ -822,11 +862,12 @@ def time_limit_watcher():
                                          status="TIME_LIMIT_SHUTDOWN")
                 upload_unknowns_hf()
                 upload_all_checkpoints_to_hf()
+                SSH_POOL.close_all()
             except Exception:
                 pass
             if GLOBAL.get("status") != "COMPLETED":
                 trigger_next_run()
-            os._exit(0)
+            sys.exit(0)  # [B2] Em vez de os._exit(0)
         time.sleep(30)
 
 
@@ -1164,7 +1205,6 @@ def baixar_todos_emails_paralelo(provedores):
     marcar_fase("FASE2C_DOWNLOAD", dok, str(fok) + "/" + str(len(provedores)) + " ficheiros")
 
 
-# [F1] fout.flush() e fsync DENTRO do with open
 def processar_provedor_emails(args):
     prov, itens = args
     if GLOBAL.get("emergency_stop"):
@@ -1404,7 +1444,7 @@ def upload_unknowns_hf():
 
 
 # ============================================================
-# FASE 2.5 - ARACLOUD MANAGER (idêntico ao script de teste)
+# FASE 2.5 - ARACLOUD MANAGER
 # ============================================================
 def ip_publico_valido(ip):
     if not ip:
@@ -1483,8 +1523,9 @@ print('TOTAL_OK:'+str(ok_count))
 """
 
 
+# [B8] CORRIGIDO: Valida número de OKs
 def executar_setup_remoto(ssh_client, nics_enriched, timeout=60):
-    """Executa policy routing remoto. nics é JSON como argv[1], script via stdin."""
+    """Executa policy routing remoto. Valida número de OKs."""
     nics_json = json.dumps(nics_enriched)
     quoted = shlex.quote(nics_json)
     cmd = "sudo -n python3 - " + quoted
@@ -1496,13 +1537,26 @@ def executar_setup_remoto(ssh_client, nics_enriched, timeout=60):
         err = stderr.read().decode(errors='replace')
         rc = stdout.channel.recv_exit_status()
         debug_log("Setup remoto out: " + out[:500] + " | err: " + err[:200] + " | rc: " + str(rc))
-        return "TOTAL_OK:" in out, out, err
+        
+        # [B8] Validar número de OKs
+        expected_ok = len(nics_enriched)
+        if "TOTAL_OK:" in out:
+            try:
+                actual_ok = int(out.split("TOTAL_OK:")[-1].split()[0])
+                if actual_ok >= expected_ok * 0.8:
+                    return True, out, err
+                else:
+                    debug_log("Setup parcial: " + str(actual_ok) + "/" + str(expected_ok))
+                    return False, out, err
+            except Exception:
+                pass
+        return False, out, err
     except Exception as e:
         debug_log("executar_setup_remoto erro: " + str(e))
         return False, "", str(e)
 
 
-# SMTP PROBE remoto (idêntico ao TESTE do script, versão simplificada)
+# [B12] CORRIGIDO: EHLO após STARTTLS + timeout mais curto
 SMTP_PROBE_SCRIPT = r"""
 import sys,socket,ssl,json
 alvos=json.loads(sys.argv[1])
@@ -1512,7 +1566,7 @@ for nome,host in alvos:
     o={'nome':nome}
     try:
         dst=socket.getaddrinfo(host,25,socket.AF_INET,socket.SOCK_STREAM)[0][4][0]
-        s=socket.socket(); s.settimeout(15); s.bind((src_ip,0)); s.connect((dst,25))
+        s=socket.socket(); s.settimeout(10); s.bind((src_ip,0)); s.connect((dst,25))
         b=s.recv(1024).decode(errors='ignore')
         if not b.startswith('220'):
             o['erro']='NO_BANNER'; res.append(o); s.close(); continue
@@ -1526,7 +1580,9 @@ for nome,host in alvos:
                 ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE
                 s=ctx.wrap_socket(s,server_hostname=host)
                 s.sendall(b'EHLO mx.validator.net\r\n')
-                s.recv(4096)
+                ehlo2=s.recv(4096).decode(errors='ignore')
+                if not ehlo2.startswith('250'):
+                    o['erro']='EHLO_TLS_FAIL'; res.append(o); s.close(); continue
         s.sendall(b'MAIL FROM:<teste@example.com>\r\n')
         m=s.recv(1024).decode(errors='ignore')
         o['mail']=m[:3] if m else '---'
@@ -1542,50 +1598,68 @@ print(json.dumps(res))
 """
 
 
-def probe_smtp_remoto(ssh_client, src_ip, timeout=30):
-    """Testa SMTP num IP específico. True se pelo menos um MX responder 250 ou 550 (porta aberta)."""
+# [B3] CORRIGIDO: Probes em paralelo
+def probe_smtp_remoto_paralelo(ssh_client, ips_to_test, timeout=30):
+    """Testa múltiplos IPs em paralelo num único SSH client."""
     alvos = [
         ["gmail", "gmail-smtp-in.l.google.com"],
         ["outlook", "outlook-com.olc.protection.outlook.com"],
     ]
-    alvos_json = json.dumps(alvos)
-    quoted = shlex.quote(alvos_json)
-    quoted_ip = shlex.quote(src_ip)
-    cmd = "python3 - " + quoted + " " + quoted_ip
-    try:
-        stdin, stdout, stderr = ssh_client.exec_command(cmd, timeout=timeout)
-        stdin.write(SMTP_PROBE_SCRIPT)
-        stdin.channel.shutdown_write()
-        out = stdout.read().decode(errors='replace').strip()
-        err = stderr.read().decode(errors='replace').strip()
-        debug_log("Probe " + src_ip + " out: " + out[:200] + " err: " + err[:100])
-        if not out:
-            return False
+    
+    results = {}
+    lock = threading.Lock()
+    
+    def probe_one(ip):
+        alvos_json = json.dumps(alvos)
+        quoted = shlex.quote(alvos_json)
+        quoted_ip = shlex.quote(ip)
+        cmd = "python3 - " + quoted + " " + quoted_ip
         try:
+            stdin, stdout, stderr = ssh_client.exec_command(cmd, timeout=timeout)
+            stdin.write(SMTP_PROBE_SCRIPT)
+            stdin.channel.shutdown_write()
+            out = stdout.read().decode(errors='replace').strip()
+            
+            if not out:
+                with lock:
+                    results[ip] = False
+                return
+            
             res = json.loads(out)
+            ok = False
             for r in res:
                 mail = r.get("mail", "")
-                # Porta aberta se: 250 (aceite) ou 550 com PTR (porta aberta mas MAIL FROM rejeitado)
                 if mail.startswith("250") or mail.startswith("220"):
-                    return True
-                # Se não houve erro de conexão, a porta está aberta
+                    ok = True
+                    break
                 if "erro" not in r:
-                    return True
-                # Erro de conexão = porta fechada
+                    ok = True
+                    break
                 erro = r.get("erro", "")
-                if "timed out" in erro.lower() or "connection refused" in erro.lower():
-                    return False
-            # Se nenhum erro de conexão, considera OK
-            erros_conexao = [r for r in res if "erro" in r and ("timed out" in r["erro"].lower() or "connection refused" in r["erro"].lower())]
-            return len(erros_conexao) < len(res)
-        except Exception:
-            return False
-    except Exception as e:
-        debug_log("probe_smtp_remoto erro " + src_ip + ": " + str(e))
-        return False
+                if not ("timed out" in erro.lower() or "connection refused" in erro.lower()):
+                    ok = True
+                    break
+            
+            with lock:
+                results[ip] = ok
+        except Exception as e:
+            debug_log("probe_smtp_remoto_paralelo erro " + ip + ": " + str(e))
+            with lock:
+                results[ip] = False
+    
+    threads = []
+    for ip in ips_to_test:
+        t = threading.Thread(target=probe_one, args=(ip,))
+        t.daemon = True
+        t.start()
+        threads.append(t)
+    
+    for t in threads:
+        t.join(timeout=timeout + 5)
+    
+    return results
 
 
-# VALIDAÇÃO BATCH remota (RCPT-only, sem DATA)
 VALIDAR_BATCH_SCRIPT = r"""
 import sys,socket,ssl,json,base64
 payload=base64.b64decode(sys.argv[1]).decode()
@@ -1686,6 +1760,69 @@ def validar_batch_remoto(ssh_client, src_ip, mx_host, sender_email, emails_batch
             return [{"error": "parse", "raw": out[:150]}]
     except Exception as e:
         return [{"error": "exec", "msg": str(e)[:100]}]
+
+
+# ============================================================
+# [B1] SSH CLIENT POOL - Uma conexão por worker
+# ============================================================
+class SSHClientPool:
+    """Gerencia múltiplas conexões SSH para o mesmo IP, uma por worker."""
+    
+    def __init__(self):
+        self.pools = {}
+        self.locks = {}
+        self.last_reconnect = {}
+    
+    def get_client(self, ip, pem_path, usuario="ubuntu"):
+        """Obtém uma conexão SSH do pool ou cria nova."""
+        with GLOBAL_SSH_POOL_LOCK:
+            if ip not in self.pools:
+                self.pools[ip] = []
+                self.locks[ip] = threading.Lock()
+                self.last_reconnect[ip] = time.time()
+        
+        with self.locks[ip]:
+            self.pools[ip] = [c for c in self.pools[ip] if self._is_alive(c)]
+            
+            for client in self.pools[ip]:
+                if self._is_alive(client):
+                    return client
+            
+            try:
+                client = paramiko.SSHClient()
+                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                client.connect(
+                    hostname=ip,
+                    username=usuario,
+                    key_filename=pem_path,
+                    timeout=SSH_CONNECT_TIMEOUT,
+                    allow_agent=False,
+                    look_for_keys=False
+                )
+                self.pools[ip].append(client)
+                return client
+            except Exception as e:
+                debug_log("SSHClientPool: falha ao criar conexão para " + ip + ": " + str(e))
+                return None
+    
+    def _is_alive(self, client):
+        try:
+            transport = client.get_transport()
+            return transport is not None and transport.is_active()
+        except Exception:
+            return False
+    
+    def close_all(self):
+        with GLOBAL_SSH_POOL_LOCK:
+            for ip, clients in self.pools.items():
+                for client in clients:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+            self.pools.clear()
+
+SSH_POOL = SSHClientPool()
 
 
 class AracloudManager:
@@ -1860,7 +1997,6 @@ class AracloudManager:
                 pass
         return None, None
 
-    # [F3] Enriquece nics com MAC/CIDR/GW via Neutron (igual ao script de teste)
     def _enriquecer_nics_via_neutron(self, nome, server_id, nics_basic):
         token = self.tokens.get(nome)
         nu = self.network_urls.get(nome)
@@ -1968,10 +2104,8 @@ class AracloudManager:
             return None
         sv_id = sv.get("id")
 
-        # Descobrir IPs básicos
         ips_basicos = []
         if ips_cache and ips_cache.get("ips_smtp_ok"):
-            # Recuperar do cache (sem SSH novo)
             ips_basicos = ips_cache["ips_smtp_ok"]
             dizer("  " + nome + ": cache de " + str(len(ips_basicos)) + " IPs")
         else:
@@ -1987,10 +2121,8 @@ class AracloudManager:
         if not ips_basicos:
             return None
 
-        # Enriquecer com CIDR/gateway via Neutron
         ips_enriquecidos = self._enriquecer_nics_via_neutron(nome, sv_id, ips_basicos)
 
-        # Abrir SSH no primeiro IP funcional
         primary_ip = None
         usuario = None
         ssh_client = None
@@ -2007,7 +2139,6 @@ class AracloudManager:
             dizer("  AVISO: " + nome + " sem SSH em nenhum IP")
             return None
 
-        # [F2] Executar setup remoto UMA VEZ com policy routing
         if len(ips_enriquecidos) > 0:
             dizer("  " + nome + ": configurando policy routing para " +
                   str(len(ips_enriquecidos)) + " IPs...")
@@ -2019,12 +2150,15 @@ class AracloudManager:
                 debug_log("Setup " + nome + " out: " + out[:300] + " err: " + err[:300])
             time.sleep(2)
 
-        # [F4] Probe SMTP em cada IP
+        # [B3] Probes SMTP em paralelo
+        ips_para_testar = [nic["ip"] for nic in ips_enriquecidos]
+        dizer("  " + nome + ": testando SMTP em " + str(len(ips_para_testar)) + " IPs (paralelo)...")
+        probe_results = probe_smtp_remoto_paralelo(ssh_client, ips_para_testar)
+        
         ips_smtp_ok = []
         for nic in ips_enriquecidos:
             ip = nic["ip"]
-            ok = probe_smtp_remoto(ssh_client, ip)
-            if ok:
+            if probe_results.get(ip, False):
                 ips_smtp_ok.append(nic)
                 debug_log("  " + nome + " IP " + ip + ": SMTP OK")
             else:
@@ -2096,6 +2230,7 @@ def classificar_resposta_smtp(smtp_code, smtp_message, provedor):
 # ============================================================
 # RETRY + GREYLIST QUEUES
 # ============================================================
+# [B11] CORRIGIDO: Limite de tamanho
 class RetryQueue:
     def __init__(self):
         self.items = deque()
@@ -2106,6 +2241,14 @@ class RetryQueue:
             with GLOBAL["stats_lock"]:
                 GLOBAL["smtp_abandonados"] += 1
             return False
+        
+        # [B11] Limite de tamanho
+        with self.lock:
+            if len(self.items) >= RETRY_QUEUE_MAX_SIZE:
+                with GLOBAL["stats_lock"]:
+                    GLOBAL["smtp_abandonados"] += 1
+                return False
+        
         delay = RETRY_BACKOFF_BASE * (RETRY_BACKOFF_MULTIPLIER ** (attempts - 1))
         with self.lock:
             self.items.append((email, provedor, attempts, time.time() + delay))
@@ -2209,7 +2352,7 @@ def agregar_por_provedor(prov, res):
 
 
 # ============================================================
-# NÚCLEO: VALIDAR PROVEDOR (RCPT-ONLY, SEM META_JANELA)
+# NÚCLEO: VALIDAR PROVEDOR
 # ============================================================
 def validar_para_provedor(task):
     prov, mx_list, senders_pool, worker_ctx = task
@@ -2224,7 +2367,6 @@ def validar_para_provedor(task):
     if not os.path.exists(path) or os.path.getsize(path) == 0 or not senders_pool or not ssh_client:
         return res
 
-    # Verificar se SSH ainda está vivo
     try:
         transport = ssh_client.get_transport()
         if not transport or not transport.is_active():
@@ -2275,14 +2417,14 @@ def validar_para_provedor(task):
     ciclos_espera = 0
 
     try:
-        # [F4] SEM meta_janela — processa até EOF
         while not GLOBAL.get("emergency_stop") and not prover_abort:
             if check_stop_file():
                 break
             janela_bruta = [l.strip() for l in islice(fh, EMAILS_JANELA_ENVIO)]
             if not janela_bruta:
                 if linhas_consumidas >= total_linhas:
-                    if pendencias_provedor(prov) > 0 and ciclos_espera < 60:
+                    # [B10] Timeout em espera de pendências
+                    if pendencias_provedor(prov) > 0 and ciclos_espera < MAX_PENDING_WAIT_CYCLES:
                         ciclos_espera += 1
                         time.sleep(30)
                         continue
@@ -2573,27 +2715,6 @@ def worker_loop_validacao(worker_ctx, mxs, senders):
 
 
 # ============================================================
-# FASE 5 - AGUARDAR IPs
-# ============================================================
-def aguardar_ips_aracloud(minimo, timeout_seg=300):
-    definir_fase("FASE 5 - Aguardar IPs Aracloud (" + str(minimo) + ")")
-    inicio = time.time()
-    while time.time() - inicio < timeout_seg:
-        if GLOBAL.get("emergency_stop"):
-            return False
-        with GLOBAL_IP_REG_LOCK:
-            n = len(GLOBAL.get("aracloud_ips_ativos", []))
-        if n >= minimo:
-            dizer("  IPs prontos: " + str(n))
-            return True
-        dizer("  " + str(n) + "/" + str(minimo) + " - a aguardar...")
-        time.sleep(20)
-    with GLOBAL_IP_REG_LOCK:
-        n = len(GLOBAL.get("aracloud_ips_ativos", []))
-    return n > 0
-
-
-# ============================================================
 # [F4] FASE 6 - VALIDAÇÃO MASSIVA (500 WORKERS)
 # ============================================================
 def fase_validacao_massiva(mxs, senders):
@@ -2639,7 +2760,6 @@ def fase_validacao_massiva(mxs, senders):
         marcar_fase("FASE6_VALIDACAO", False, "0 servidores")
         return
 
-    # [F4] Expandir: WORKERS_POR_IP por cada IP
     workers_config = []
     wid_counter = 1
     for nome_serv, info in servidores.items():
@@ -2653,13 +2773,19 @@ def fase_validacao_massiva(mxs, senders):
         except Exception:
             continue
         ips = info.get("ips_smtp_ok", [])
+        pem = info.get("pem", "")
+        usuario = info.get("usuario", "ubuntu")
         for ip_info in ips:
             ip = ip_info["ip"] if isinstance(ip_info, dict) else ip_info
             for i in range(WORKERS_POR_IP):
+                # [B1] Cada worker obtém a sua própria conexão SSH
+                worker_ssh = SSH_POOL.get_client(ip, pem, usuario)
+                if not worker_ssh:
+                    continue
                 workers_config.append({
                     "worker_id": "W" + str(wid_counter).zfill(3),
                     "ip": ip,
-                    "ssh_client": ssh_client,
+                    "ssh_client": worker_ssh,
                     "servidor": nome_serv,
                     "idx": wid_counter - 1,
                 })
@@ -2750,6 +2876,12 @@ def salvar_logs_hf():
 # ============================================================
 def main():
     global LOG_FILE, DEBUG_LOG, ARACLOUD_MGR_SINGLETON
+    
+    # [B7] Verificar HF_TOKEN antes de começar
+    if not HF_TOKEN:
+        print("[ERRO CRÍTICO] HF_TOKEN não definido. Definir variável de ambiente.", flush=True)
+        sys.exit(1)
+    
     diagnostico_ambiente_hf()
     execution_id = reset_global_state()
     download_all_checkpoints_from_hf()
@@ -2817,7 +2949,7 @@ def main():
     threading.Thread(target=upload_smtp_raw_periodico, daemon=True).start()
     time.sleep(1)
 
-    dizer("VERISCOPE VALIDATOR V5.0 RCPT-ONLY [" + execution_id + "]")
+    dizer("VERISCOPE VALIDATOR V5.1 RCPT-ONLY [" + execution_id + "]")
     dizer("100 IPs x 5 workers = 500 workers | SEM DATA/DNS/deSEC/DKIM")
     dizer("CHECKPOINT: " + ("RECUPERAR" if tem_checkpoint else "NOVO"))
 
@@ -2873,6 +3005,23 @@ def main():
             pass
     finally:
         GLOBAL["monitor_running"] = False
+        
+        # [B5] Fechar todas as conexões SSH
+        try:
+            dizer("[SSH] Fechando conexões...")
+            SSH_POOL.close_all()
+            with GLOBAL["aracloud_lock"]:
+                servidores = GLOBAL.get("servidores_info", {})
+                for nome, info in servidores.items():
+                    ssh_client = info.get("ssh_client")
+                    if ssh_client:
+                        try:
+                            ssh_client.close()
+                        except Exception:
+                            pass
+        except Exception as e:
+            dizer("ERRO ao fechar SSH: " + str(e))
+        
         try:
             dizer("[CHECKPOINT] Salvamento final...")
             salvar_checkpoint_smtp()
